@@ -36,7 +36,7 @@ nodes, not by training or validation loss, which have ranked models differently 
 default for retrieval.  The margin loss (EP-B's) suits embeddings used as features, such as node
 classification.  InfoNCE puts more weight on the top of the ranking but overfits: pair it with
 `--valid-edges` and `--keep-best-probe` to stop at the best pass.  The listwise losses (ListNet,
-ListMLE, ApproxNDCG) train against personalised PageRank lists, for multi-hop relevance.
+ListMLE, ApproxNDCG, LambdaRank) train against personalised PageRank lists, for multi-hop relevance.
 
 **Negatives.**  Random negatives give the broadest separation from unrelated nodes.  To retrieve
 one node type for another (items for queries, papers for authors), draw each side's negatives
@@ -192,7 +192,7 @@ size.
 * `loss`: margin, starspace, rank, rankspace (as cloverleaf) or `infonce`: cross entropy over
   cosine similarities divided by a temperature (`gamma`).  With `pool_negatives`, each node's
   softmax runs over the whole negative pool with one matrix multiply.
-* `listnet` / `listmle` / `approxndcg`: no reconstruction.  Each node is scored against its own personalised
+* `listnet` / `listmle` / `approxndcg` / `lambdarank`: no reconstruction.  Each node is scored against its own personalised
   PageRank list, which cloverleaf builds (`cloverleaf.ppr_lists`, as `PprRankLearner` uses, with
   `ppr_k`, `ppr_walks`, `ppr_steps`, `ppr_beta`, `ppr_compression` and `ppr_other_type`), and
   against negatives from the pool.  `ppr_steps` below 1 is the restart probability; a whole
@@ -204,7 +204,10 @@ size.
   likelihood of the listed nodes coming first, in order; ApproxNDCG (Qin, Liu and Li, 2010) is
   one minus NDCG, with the list's weights as gains and each listed node's rank replaced by the
   smooth `1 + sum_j sigmoid(l_j - l_i)` over the logits, as cloverleaf's PprRank `"approxndcg"`
-  computes it.  This trains embeddings the way
+  computes it; LambdaRank (Burges et al., 2006, as the loss of Wang et al., 2018) is a logistic
+  loss on every pair of a listed node and a node of lower gain, weighted by how much swapping
+  the two at their current ranks would change NDCG, so pairs near the top of the ranking carry
+  the most gradient.  This trains embeddings the way
   retrieval uses them, node against node, and needs cloverleaf installed.
 * `neighbour_pooling` ("mean" by default) combines a nested reconstruction's neighbours.  A
   weighted mean keeps h~(v) in the same space as the node embeddings it's compared with;

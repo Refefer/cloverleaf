@@ -36,7 +36,7 @@ class Config:
     lr_cycles: int = 1               # sawtooth only: the number of cycles
     init: str = "unit"               # "unit" or "glorot"
     loss: str = "margin"             # margin, starspace, rank, rankspace, infonce; or listnet,
-                                     # listmle or approxndcg over each node's PPR list rather than
+                                     # listmle, approxndcg or lambdarank over each node's PPR list rather than
                                      # reconstructing (gamma: their logits' temperature)
     gamma: float = 1.0               # the loss's margin / threshold
     negatives: int = 1

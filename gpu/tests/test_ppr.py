@@ -48,7 +48,7 @@ def test_other_type_only_keeps_the_other_type(tmp_path):
         assert listed and all(types[u] != types[v] for u in listed)
 
 
-@pytest.mark.parametrize("loss", ["listnet", "listmle", "approxndcg"])
+@pytest.mark.parametrize("loss", ["listnet", "listmle", "approxndcg", "lambdarank"])
 @pytest.mark.parametrize("pool_negatives", [False, True])
 def test_listwise_losses_learn_the_cliques(cliques, loss, pool_negatives):
     path, graph = cliques
@@ -139,7 +139,7 @@ def test_invalid_sampling_and_steps_are_rejected(cliques, bad):
         train(graph, cfg, log=lambda m: None, lists=build_lists(path, graph, Config(ppr_k=10, ppr_walks=10)))
 
 
-@pytest.mark.parametrize("loss", ["listnet", "approxndcg"])
+@pytest.mark.parametrize("loss", ["listnet", "approxndcg", "lambdarank"])
 @pytest.mark.parametrize("pool_negatives", [False, True])
 def test_listwise_losses_train_with_negative_types(tmp_path, loss, pool_negatives):
     """Two markets of queries and products; each side draws only the other side as negatives.

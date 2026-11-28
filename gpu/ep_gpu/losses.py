@@ -170,4 +170,34 @@ def approxndcg(pos_logits, pos_w, neg_logits):
     return torch.where(idcg > 0, 1 - dcg / idcg.clamp(min=1e-12), torch.zeros_like(idcg))
 
 
-LISTWISE = {"listnet": listnet, "listmle": listmle, "approxndcg": approxndcg}
+def lambdarank(pos_logits, pos_w, neg_logits):
+    """LambdaRank (Burges et al., 2006) as a loss (Wang et al., 2018): over every pair of a
+    positive i and an item j of lower gain, the logistic loss log(1 + exp(l_j - l_i)) weighted by
+    |delta NDCG|, the change in NDCG from swapping the two at their current ranks:
+    |g_i - g_j| * |1 / log2(1 + r_i) - 1 / log2(1 + r_j)| / IDCG.  Gains are 2^w - 1 (0 for every
+    negative); ranks come from the current logits and carry no gradient, so the gradients are
+    LambdaRank's lambdas.  The logits are already divided by the temperature (gamma), the
+    logistic's sharpness.  0 for an empty list."""
+    valid = pos_w > 0
+    pos = pos_logits.masked_fill(~valid, MASKED)
+    every = torch.cat([pos, neg_logits], 1)                          # (B, k + n)
+    counts = every > MASKED / 2                                      # not padding, not masked
+    gain = torch.where(valid, torch.exp2(pos_w) - 1, torch.zeros_like(pos_w))
+    every_gain = torch.cat([gain, torch.zeros_like(neg_logits)], 1)
+    with torch.no_grad():
+        # Each item's rank (from 1) by descending logit; padding and masked items sort last.
+        rank = torch.empty_like(every)
+        order = every.argsort(1, descending=True)
+        positions = torch.arange(1, every.shape[1] + 1, device=every.device, dtype=every.dtype)
+        rank.scatter_(1, order, positions.expand_as(every))
+        discount = 1 / torch.log2(1 + rank)
+        ideal = gain.sort(1, descending=True).values
+        idcg = (ideal / torch.log2(positions[:ideal.shape[1]] + 1)).sum(1)
+        k = pos.shape[1]
+        delta = (gain[:, :, None] - every_gain[:, None, :]) * (discount[:, :k, None] - discount[:, None, :]).abs()
+        pairs = valid[:, :, None] & counts[:, None, :] & (delta > 0)
+        weight = torch.where(pairs, delta, torch.zeros_like(delta)) / idcg.clamp(min=1e-12)[:, None, None]
+    return (weight * torch.nn.functional.softplus(every[:, None, :] - pos[:, :, None])).sum((1, 2))
+
+
+LISTWISE = {"listnet": listnet, "listmle": listmle, "approxndcg": approxndcg, "lambdarank": lambdarank}

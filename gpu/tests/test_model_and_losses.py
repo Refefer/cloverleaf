@@ -206,7 +206,7 @@ def test_masked_negatives_drop_out_and_keep_gradients_finite():
     pos_logits, pos_w, neg_logits = _listwise_case()
     pos_logits.requires_grad_(True)
     masked = torch.cat([neg_logits, torch.full((3, 2), losses.MASKED, dtype=torch.float64)], 1)
-    for loss in (losses.listnet, losses.listmle, losses.approxndcg):
+    for loss in (losses.listnet, losses.listmle, losses.approxndcg, losses.lambdarank):
         assert torch.allclose(loss(pos_logits, pos_w, masked), loss(pos_logits, pos_w, neg_logits))
         loss(pos_logits, pos_w, masked).sum().backward()
         assert torch.isfinite(pos_logits.grad).all()
@@ -289,3 +289,36 @@ def test_embedding_dropout_trains(tmp_path, loss):
     same = torch.tensor([[(i < 10) == (j < 10) for j in range(20)] for i in range(20)])
     off = ~torch.eye(20, dtype=torch.bool)
     assert S[same & off].mean() > S[~same].mean() + 0.2
+
+
+def test_lambdarank_is_the_delta_ndcg_weighted_pairwise_logistic_loss():
+    pos_logits, pos_w, neg_logits = _listwise_case()
+    pos_logits.requires_grad_(True)
+    got = losses.lambdarank(pos_logits, pos_w, neg_logits)
+    for b in range(3):
+        k = int((pos_w[b] > 0).sum())
+        logits = torch.cat([pos_logits[b, :k], neg_logits[b]]).detach()
+        gains = torch.cat([2 ** pos_w[b, :k] - 1, torch.zeros(5, dtype=torch.float64)])
+        rank = torch.empty_like(logits)
+        rank[logits.argsort(descending=True)] = torch.arange(1, len(logits) + 1, dtype=torch.float64)
+        ideal = (gains.sort(descending=True).values / torch.log2(torch.arange(len(gains), dtype=gains.dtype) + 2)).sum()
+        want = torch.zeros((), dtype=torch.float64)
+        for i in range(k):
+            for j in range(len(logits)):
+                if gains[i] > gains[j]:
+                    swap = (gains[i] - gains[j]) * (1 / torch.log2(1 + rank[i]) - 1 / torch.log2(1 + rank[j])).abs()
+                    want = want + swap / ideal * torch.log1p(torch.exp(logits[j] - logits[i]))
+        assert torch.allclose(got[b], want), b
+    assert got[2].item() == 0                                   # an empty list
+    # The ranks carry no gradient: each positive's gradient is the sum of its pairs' lambdas.
+    got.sum().backward()
+    assert torch.isfinite(pos_logits.grad).all() and (pos_logits.grad[2] == 0).all()
+    assert (pos_logits.grad[1, 0] < 0) and (pos_logits.grad[1, 1:] == 0).all()
+
+
+def test_lambdarank_is_lower_for_a_better_order():
+    pos_w = torch.tensor([[0.6, 0.4]], dtype=torch.float64)
+    loss = lambda pos, neg: losses.lambdarank(torch.tensor([pos], dtype=torch.float64), pos_w,
+                                              torch.tensor([neg], dtype=torch.float64)).item()
+    right, swapped, buried = loss([3.0, 2.0], [0.0, -1.0]), loss([2.0, 3.0], [0.0, -1.0]), loss([0.0, -1.0], [3.0, 2.0])
+    assert 0 < right < swapped < buried
