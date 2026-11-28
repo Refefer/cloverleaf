@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from ep_gpu import data
-from ep_gpu.train import Config, embed_feature_sets, export, node_embeddings, train
+from ep_gpu.train import Config, embed_feature_sets, export, learning_rate, node_embeddings, train
 
 
 @pytest.fixture
@@ -257,3 +257,42 @@ def test_sawtooth_trains(two_cliques):
     cfg = Config(dims=16, passes=60, batch_size=4, lr=0.2, loss="starspace", gamma=0.5, negatives=3,
                  optimizer="rowwise_adagrad", lr_schedule="sawtooth", lr_cycles=3, device="cpu", seed=3)
     assert separation(node_embeddings(train(two_cliques, cfg, log=lambda m: None), two_cliques)) > 0.3
+
+
+def test_plateau_cuts_the_rate_after_passes_without_improvement():
+    from ep_gpu.train import Plateau
+    plateau = Plateau(patience=2, factor=0.5, floor=0.2)
+    # Falling losses never cut; one worse pass between better ones doesn't either.
+    assert [plateau.update(v) for v in (5.0, 4.0, 4.5, 3.9, 3.8)] == [False] * 5 and plateau.scale == 1.0
+    # Two passes in a row without beating 3.8: a cut.
+    assert [plateau.update(v) for v in (3.9, 3.85)] == [False, False] and plateau.scale == 0.5
+    # The cut starts a new reference at the loss it was made at (3.85), not the old best (3.8):
+    # 3.82 is progress at the new rate, so nothing is stale.
+    assert not plateau.update(3.82) and plateau.stale == 0 and plateau.scale == 0.5
+    assert [plateau.update(v) for v in (3.83, 3.84)] == [False, False] and plateau.scale == 0.25
+    assert [plateau.update(v) for v in (3.9, 3.9)] == [False, True] and plateau.scale == 0.125
+
+
+def test_plateau_schedule_holds_the_rate_after_warmup():
+    cfg = Config(lr=1.0, lr_schedule="plateau")
+    assert learning_rate(cfg, 0, 100) == pytest.approx(0.01)
+    assert learning_rate(cfg, 10, 100) == learning_rate(Config(lr=1.0), 10, 100)
+    assert learning_rate(cfg, 20, 100) == learning_rate(cfg, 99, 100) == 1.0
+
+
+def test_plateau_trains_and_stops_early(two_cliques):
+    lines = []
+    cfg = Config(dims=8, passes=200, batch_size=8, lr=0.05, negative_pool=None, valid_pct=0.2,
+                 optimizer="rowwise_adagrad", lr_schedule="plateau", lr_patience=1, lr_factor=0.1,
+                 device="cpu", seed=3)
+    train(two_cliques, cfg, log=lines.append)
+    assert any("stopped after pass" in line for line in lines) and len(lines) < 200
+
+
+@pytest.mark.parametrize("kwargs", [dict(lr_patience=0), dict(lr_factor=1.0), dict(lr_factor=0.0),
+                                    dict(valid_pct=0.0)])
+def test_invalid_plateau_settings_are_rejected(two_cliques, kwargs):
+    cfg = Config(**{**dict(dims=4, passes=2, batch_size=8, negative_pool=None, valid_pct=0.2,
+                           lr_schedule="plateau", device="cpu"), **kwargs})
+    with pytest.raises(ValueError):
+        train(two_cliques, cfg, log=lambda m: None)

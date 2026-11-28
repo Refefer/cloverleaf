@@ -145,7 +145,10 @@ GPU model.
 * `neighbour_pooling="attention"` (a nested reconstruction's neighbours combined by attention
   rather than their weighted mean) and flat attention reconstructions are GPU only.
 * GPU only: the "sawtooth" learning rate (`lr_cycles` equal cycles, each a linear decay from `lr`
-  to `lr`/100, the first after the warmup), row-wise optimisers and a bfloat16 table, InfoNCE and
+  to `lr`/100, the first after the warmup); the "plateau" learning rate (cosine's warmup, then
+  `lr` held until the validation loss hasn't improved for `lr_patience` passes in a row, when it's
+  multiplied by `lr_factor`; a cut starts a new reference at the loss it was made at, and training
+  stops once the rate would fall below `lr`/100; it needs `valid_pct`); row-wise optimisers and a bfloat16 table, InfoNCE and
   the listwise losses, zero-initialised offsets with `--shared-namespace`, and `epoch_after`; and
   the options below: midpoint pooling in the Poincaré ball, `margin_sq`, the
   attention variants and `feature_importance` (cloverleaf has the Poincaré geometry itself, with

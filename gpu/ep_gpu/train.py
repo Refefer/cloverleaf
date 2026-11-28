@@ -30,10 +30,17 @@ class Config:
     dense_lr: float = 1e-3           # the attention weights' rate; they share lr's schedule shape.
                                      # Dense matrices need far smaller steps than sparse embeddings.
     lr_schedule: str = "cosine"      # "cosine" (20% warmup from lr/100, then cosine to lr/100),
-                                     # "constant", or "sawtooth": lr_cycles equal cycles, each a
+                                     # "constant", "sawtooth": lr_cycles equal cycles, each a
                                      # linear decay from lr to lr/100 (the first after the warmup),
-                                     # so the rate jumps back to lr at every restart
+                                     # so the rate jumps back to lr at every restart; or "plateau":
+                                     # cosine's warmup, then lr held until the validation loss
+                                     # hasn't improved for lr_patience passes in a row, when it's
+                                     # multiplied by lr_factor; training stops once it would fall
+                                     # below lr/100
     lr_cycles: int = 1               # sawtooth only: the number of cycles
+    lr_patience: int = 3             # plateau only: passes in a row without a lower validation
+                                     # loss than the best at the current rate, before a cut
+    lr_factor: float = 0.5           # plateau only: what a cut multiplies the rate by
     init: str = "unit"               # "unit" or "glorot"
     loss: str = "margin"             # margin, starspace, rank, rankspace, infonce; or listnet,
                                      # listmle, approxndcg or lambdarank over each node's PPR list rather than
@@ -137,7 +144,29 @@ class Config:
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-LR_SCHEDULES = ("cosine", "constant", "sawtooth")
+LR_SCHEDULES = ("cosine", "constant", "sawtooth", "plateau")
+
+
+class Plateau:
+    """The "plateau" schedule's state: a scale on the learning rate, cut by `factor` when the
+    validation loss hasn't improved for `patience` passes in a row.  Improvement is against the
+    lowest loss seen at the current rate: a cut starts a new reference at the loss it was made
+    at, so each rate is judged on its own progress, not against an earlier rate's best.
+    update() takes a pass's loss and returns whether training should stop: the scale has fallen
+    below `floor`."""
+
+    def __init__(self, patience, factor, floor=0.01):
+        self.patience, self.factor, self.floor = patience, factor, floor
+        self.scale, self.best, self.stale = 1.0, None, 0
+
+    def update(self, loss):
+        if self.best is None or loss < self.best:
+            self.best, self.stale = loss, 0
+            return False
+        self.stale += 1
+        if self.stale >= self.patience:
+            self.scale, self.best, self.stale = self.scale * self.factor, loss, 0
+        return self.scale < self.floor
 
 
 def learning_rate(cfg, step, total):
@@ -155,6 +184,8 @@ def learning_rate(cfg, step, total):
     warmup = total // 5
     if step < warmup:
         return low + (cfg.lr - low) * step / warmup
+    if cfg.lr_schedule == "plateau":
+        return cfg.lr                  # scaled by the Plateau state in train()
     ratio = min((step - warmup) / max(total - warmup, 1), 1.0)
     return low + 0.5 * (cfg.lr - low) * (1 + math.cos(math.pi * ratio))
 
@@ -462,6 +493,10 @@ def train(graph, cfg, log=print, lists=None):
         raise ValueError(f"lr_schedule must be one of {', '.join(LR_SCHEDULES)}, got {cfg.lr_schedule!r}")
     if cfg.lr_cycles < 1 or (cfg.lr_cycles > 1 and cfg.lr_schedule != "sawtooth"):
         raise ValueError(f"lr_cycles must be >= 1, and above 1 only with lr_schedule 'sawtooth', got {cfg.lr_cycles}")
+    if cfg.lr_schedule == "plateau":
+        if cfg.lr_patience < 1 or not 0 < cfg.lr_factor < 1:
+            raise ValueError(f"plateau needs lr_patience >= 1 and lr_factor in (0, 1), got "
+                             f"{cfg.lr_patience} and {cfg.lr_factor}")
     if cfg.epoch_after is not None and (cfg.update_frequency != "epoch" or cfg.epoch_after < 1):
         raise ValueError(f"epoch_after needs update_frequency 'epoch' and a value >= 1, got {cfg.epoch_after!r}")
     set_precision(cfg, device)
@@ -512,9 +547,13 @@ def train(graph, cfg, log=print, lists=None):
     if cfg.keep_best_probe and probe is None:
         raise ValueError("keep_best_probe needs the ranking check: valid_edges or valid_pct, and valid_negatives")
     best = (-1.0, 0, None)   # (hr@10, pass, model state) with keep_best_probe
+    plateau = Plateau(cfg.lr_patience, cfg.lr_factor) if cfg.lr_schedule == "plateau" else None
+    if plateau is not None and not len(valid):
+        raise ValueError("lr_schedule 'plateau' needs a validation loss: valid_pct")
+    scale = lambda: plateau.scale if plateau is not None else 1.0
     for p in range(cfg.passes):
         per_pass = p >= epoch_from
-        start, running, lr = time.time(), 0.0, learning_rate(cfg, p * steps_per_pass, total)
+        start, running, lr = time.time(), 0.0, learning_rate(cfg, p * steps_per_pass, total) * scale()
         perm = anchors[torch.randperm(len(anchors), device=graph_device, generator=gen)]
         model.train()
         if per_pass and dense_opt is not None:
@@ -523,7 +562,7 @@ def train(graph, cfg, log=print, lists=None):
             nodes = perm[b * cfg.batch_size:(b + 1) * cfg.batch_size]
             table_opt.zero_grad()
             if not per_pass:
-                lr = learning_rate(cfg, p * steps_per_pass + b, total)
+                lr = learning_rate(cfg, p * steps_per_pass + b, total) * scale()
                 set_lr(lr)
                 if dense_opt is not None:
                     dense_opt.zero_grad()
@@ -560,6 +599,11 @@ def train(graph, cfg, log=print, lists=None):
             if cfg.keep_best_probe and hr > best[0]:
                 best = (hr, p + 1, {k: v.detach().clone() for k, v in model.state_dict().items()})
         log(f"{message} ({time.time() - start:.1f}s)")
+        # The warmup's passes don't count against the patience: the rate is still rising.
+        if plateau is not None and (p + 1) * steps_per_pass >= total // 5:
+            if plateau.update(float(total_vl) / len(valid)):
+                log(f"stopped after pass {p + 1}: the learning rate fell below lr/100")
+                break
     if best[2] is not None:
         model.load_state_dict(best[2])
         log(f"kept pass {best[1]}, held-out hr@10 {best[0]:.4f}")
