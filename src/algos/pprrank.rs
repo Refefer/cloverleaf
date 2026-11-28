@@ -34,7 +34,12 @@ pub enum Loss {
     /// ApproxNDCG (Qin, Liu and Li, 2010): one minus NDCG over the ranked list, with each node's
     /// rank replaced by a smooth estimate, `1 + sum_j sigmoid((s_j - s_i) / temperature)`, so
     /// it can be optimised directly.  The gains are the PPR weights.
-    ApproxNdcg { temperature: f32, weight_decay: f32 }
+    ApproxNdcg { temperature: f32, weight_decay: f32 },
+    /// LambdaRank (Burges et al., 2006), as the loss of Wang et al. (2018): a logistic loss,
+    /// `ln(1 + exp((s_j - s_i) / temperature))`, on every pair of a listed node `i` and a node `j`
+    /// of lower gain, weighted by how much swapping the two at their current ranks would change
+    /// NDCG.  The gains are the PPR weights.
+    LambdaRank { temperature: f32, weight_decay: f32 }
 }
 
 impl Loss {
@@ -42,17 +47,8 @@ impl Loss {
     /// gradients.
     pub const DEFAULT_APPROX_NDCG_TEMPERATURE: f32 = 0.1;
 
-    /// "listnet" (in passive mode), "listmle" or "approxndcg" (at the default temperature),
-    /// with L2 weight decay `weight_decay`.
-    pub fn from_name(name: &str, weight_decay: f32) -> Result<Self, Error> {
-        match name {
-            "listnet" => Ok(Loss::ListNet { passive: true, weight_decay }),
-            "listmle" => Ok(Loss::ListMLE { weight_decay }),
-            "approxndcg" => Ok(Loss::ApproxNdcg { temperature: Self::DEFAULT_APPROX_NDCG_TEMPERATURE, weight_decay }),
-            other => Err(Error::InvalidArgument(format!(
-                "loss must be \"listnet\", \"listmle\" or \"approxndcg\", got {:?}", other)))
-        }
-    }
+    /// LambdaRank's default temperature: smaller makes the pairwise logistic loss sharper.
+    pub const DEFAULT_LAMBDA_RANK_TEMPERATURE: f32 = 1.0;
 
     /// ApproxNDCG at `temperature`, which must be finite and positive.
     pub fn approx_ndcg(temperature: f32, weight_decay: f32) -> Result<Self, Error> {
@@ -61,6 +57,25 @@ impl Loss {
                 "the ApproxNDCG temperature must be finite and positive, got {}", temperature)))
         }
         Ok(Loss::ApproxNdcg { temperature, weight_decay })
+    }
+
+    /// LambdaRank at `temperature`, which must be finite and positive.
+    pub fn lambda_rank(temperature: f32, weight_decay: f32) -> Result<Self, Error> {
+        if !(temperature.is_finite() && temperature > 0f32) {
+            return Err(Error::InvalidArgument(format!(
+                "the LambdaRank temperature must be finite and positive, got {}", temperature)))
+        }
+        Ok(Loss::LambdaRank { temperature, weight_decay })
+    }
+
+    /// The same loss with L2 weight decay `weight_decay`.
+    pub fn with_weight_decay(self, weight_decay: f32) -> Self {
+        match self {
+            Loss::ListNet { passive, .. } => Loss::ListNet { passive, weight_decay },
+            Loss::ListMLE { .. } => Loss::ListMLE { weight_decay },
+            Loss::ApproxNdcg { temperature, .. } => Loss::ApproxNdcg { temperature, weight_decay },
+            Loss::LambdaRank { temperature, .. } => Loss::LambdaRank { temperature, weight_decay }
+        }
     }
 }
 
@@ -413,6 +428,14 @@ impl PprRank {
                     list_loss = list_loss + weight_decay * comp_weight_decay(&query_node, &ranked_embeddings, 0.1f32)
                 }
                 list_loss
+            },
+            Loss::LambdaRank { temperature, weight_decay } => {
+                let logits = compute_logits(&query_node, &ranked_embeddings, false);
+                let mut list_loss = lambda_rank_loss(&logits, &ranked_scores, temperature);
+                if weight_decay > 0f32 {
+                    list_loss = list_loss + weight_decay * comp_weight_decay(&query_node, &ranked_embeddings, 0.1f32)
+                }
+                list_loss
             }
         };
 
@@ -587,6 +610,47 @@ fn approx_ndcg_loss(logits: &ANode, gains: &[f32], temperature: f32) -> ANode {
         (gain(*y) * std::f32::consts::LN_2 / idcg) / (rank + 1f32).ln()
     }).collect();
     1f32 - terms.sum_all()
+}
+
+/// LambdaRank as a loss: over every pair of a positive `i` and an item `j` of lower gain,
+/// `|delta NDCG_ij| * ln(1 + exp((s_j - s_i) / temperature))`, where
+/// `|delta NDCG_ij| = (g_i - g_j) * |1 / log2(1 + r_i) - 1 / log2(1 + r_j)| / IDCG` is the change
+/// in NDCG from swapping the two at their current ranks `r`.  Gains are `2^y - 1` from the PPR
+/// weights `y` (zero for the negatives).  The ranks come from the current scores and are
+/// constants, so the gradients are LambdaRank's lambdas.  0 for a list without positives.
+fn lambda_rank_loss(logits: &ANode, gains: &[f32], temperature: f32) -> ANode {
+    let gain: Vec<f32> = gains.iter().map(|y| if *y > 0f32 { 2f32.powf(*y) - 1f32 } else { 0f32 }).collect();
+    let mut ideal: Vec<f32> = gain.iter().cloned().filter(|g| *g > 0f32).collect();
+    ideal.sort_by(|a, b| b.total_cmp(a));
+    let idcg: f32 = ideal.iter().enumerate().map(|(r, g)| g / (2f32 + r as f32).log2()).sum();
+    if !(idcg > 0f32) {
+        return Constant::scalar(0f32)
+    }
+    // Each item's discount at its current rank, 1 / log2(1 + rank), ranks from 1.
+    let scores = logits.value();
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    let mut discount = vec![0f32; scores.len()];
+    order.iter().enumerate().for_each(|(r, i)| discount[*i] = 1f32 / (2f32 + r as f32).log2());
+
+    let terms: Vec<ANode> = (0..gain.len()).filter(|i| gain[*i] > 0f32).filter_map(|i| {
+        let weights: Vec<f32> = (0..gain.len()).map(|j| {
+            if gain[i] > gain[j] { (gain[i] - gain[j]) * (discount[i] - discount[j]).abs() / idcg } else { 0f32 }
+        }).collect();
+        if weights.iter().all(|w| *w == 0f32) {
+            return None
+        }
+        // softplus(x) = max(x, 0) + ln(1 + exp(-|x|)), with -|x| = x - 2 max(x, 0): exp can't
+        // overflow.
+        let x = (logits - &logits.slice(i, 1)) * (1f32 / temperature);
+        let relu = x.maximum(0f32);
+        let softplus = &relu + &((&x - &(&relu * 2f32)).exp() + 1f32).ln();
+        Some((softplus * Constant::new(weights)).sum())
+    }).collect();
+    if terms.is_empty() {
+        return Constant::scalar(0f32)
+    }
+    terms.sum_all()
 }
 
 /// The query's scores for each ranked node: dot products, or cosine similarities times 5.  These
@@ -832,18 +896,17 @@ mod ep_tests {
     }
 
     #[test]
-    fn test_loss_names_are_strict() {
-        assert_eq!(Loss::from_name("listnet", 0.1).unwrap(), Loss::ListNet { passive: true, weight_decay: 0.1 });
-        assert_eq!(Loss::from_name("listmle", 0.).unwrap(), Loss::ListMLE { weight_decay: 0. });
-        assert_eq!(Loss::from_name("approxndcg", 0.).unwrap(),
-                   Loss::ApproxNdcg { temperature: Loss::DEFAULT_APPROX_NDCG_TEMPERATURE, weight_decay: 0. });
-        for bad in ["ListNet", "list_mle", "approx_ndcg", ""] {
-            assert!(Loss::from_name(bad, 0.).is_err(), "{}", bad);
-        }
+    fn test_loss_settings_are_checked() {
         for bad in [0f32, -1., f32::NAN, f32::INFINITY] {
             assert!(Loss::approx_ndcg(bad, 0.).is_err(), "{}", bad);
         }
         assert_eq!(Loss::approx_ndcg(0.5, 0.).unwrap(), Loss::ApproxNdcg { temperature: 0.5, weight_decay: 0. });
+        assert_eq!(Loss::lambda_rank(0.5, 0.).unwrap().with_weight_decay(0.2),
+                   Loss::LambdaRank { temperature: 0.5, weight_decay: 0.2 });
+        assert_eq!(Loss::ListNet { passive: false, weight_decay: 0. }.with_weight_decay(0.3),
+                   Loss::ListNet { passive: false, weight_decay: 0.3 });
+        assert_eq!(Loss::lambda_rank(0.5, 0.).unwrap(), Loss::LambdaRank { temperature: 0.5, weight_decay: 0. });
+        assert!(Loss::lambda_rank(0., 0.).is_err() && Loss::lambda_rank(f32::NAN, 0.).is_err());
     }
 
     /// The exact NDCG of ranking by `scores`, for checking ApproxNDCG's low-temperature limit.
@@ -884,6 +947,51 @@ mod ep_tests {
         let grad = graph.get_grad(&scores).unwrap();
         assert!(grad.iter().all(|g| g.is_finite()), "{:?}", grad);
         assert!(grad[0] < 0. && grad[2] > 0., "descent raises positive 0, lowers negative 2: {:?}", grad);
+    }
+
+    /// LambdaRank is the delta-NDCG-weighted pairwise logistic loss, at the scores' own ranks.
+    #[test]
+    fn test_lambda_rank_matches_the_pairwise_definition() {
+        let gains = [0.5f32, 0.3, 0.2, 0., 0., 0.];
+        let g = |y: f32| if y > 0. { 2f32.powf(y) - 1. } else { 0. };
+        for (scores, temperature) in [([6f32, 5., 4., 3., 2., 1.], 1f32), ([1., 2., 3., 4., 5., 6.], 0.5),
+                                      ([4., 6., 1., 5., 2., 3.], 2.)] {
+            let loss = lambda_rank_loss(&Variable::new(scores.to_vec()), &gains, temperature).value()[0];
+            let mut order: Vec<usize> = (0..6).collect();
+            order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+            let mut rank = [0f32; 6];
+            order.iter().enumerate().for_each(|(r, i)| rank[*i] = 1. + r as f32);
+            let idcg: f32 = (0..3).map(|r| g(gains[r]) / (2. + r as f32).log2()).sum();
+            let mut want = 0f32;
+            for i in 0..6 {
+                for j in 0..6 {
+                    if g(gains[i]) > g(gains[j]) {
+                        let swap = (g(gains[i]) - g(gains[j])) * (1. / (1. + rank[i]).log2() - 1. / (1. + rank[j]).log2()).abs();
+                        want += swap / idcg * (1. + ((scores[j] - scores[i]) / temperature).exp()).ln();
+                    }
+                }
+            }
+            assert!((loss - want).abs() < 1e-5, "scores {:?}: {} vs {}", scores, loss, want);
+        }
+        // A better order costs less; no positives costs nothing.
+        let at = |s: [f32; 6]| lambda_rank_loss(&Variable::new(s.to_vec()), &gains, 1.).value()[0];
+        assert!(at([6., 5., 4., 3., 2., 1.]) < at([5., 6., 4., 3., 2., 1.]));
+        assert!(at([5., 6., 4., 3., 2., 1.]) < at([1., 2., 3., 4., 5., 6.]));
+        assert_eq!(lambda_rank_loss(&Variable::new(vec![1., 2.]), &[0., 0.], 1.).value()[0], 0.);
+    }
+
+    /// Its gradient raises the positives' scores and lowers the negatives', and stays finite for
+    /// large score gaps in either direction.
+    #[test]
+    fn test_lambda_rank_gradient() {
+        let scores = Variable::new(vec![1., 3., 2., -500., 500.]);
+        let loss = lambda_rank_loss(&scores, &[0.6, 0.4, 0., 0., 0.], 0.5);
+        assert!(loss.value()[0].is_finite());
+        let mut graph = Graph::new();
+        graph.backward(&loss);
+        let grad = graph.get_grad(&scores).unwrap();
+        assert!(grad.iter().all(|g| g.is_finite()), "{:?}", grad);
+        assert!(grad[0] < 0. && grad[1] < 0. && grad[2] > 0. && grad[4] > 0., "{:?}", grad);
     }
 
     /// Named PPR lists check their sizes, and can keep only the other node type.

@@ -552,6 +552,7 @@ A simple random projection based ANN method which can be consumed directly or in
 | Class | Constructor (Python) | Key Methods |
 |-------|----------------------|-------------|
 | `PprRankLearner` | See full signature below* | `learn_features(graph: Graph, features: FeatureSet, feature_embeddings: NodeEmbeddings \| None = None, indicator: bool = True, seed: int \| None = None) -> NodeEmbeddings` |
+| `PprRankLoss` | `PprRankLoss.listnet(passive: bool = True)`<br>`PprRankLoss.listmle()`<br>`PprRankLoss.approxndcg(temperature: float = 0.1)`<br>`PprRankLoss.lambdarank(temperature: float = 1.0)` | *(passed as `PprRankLearner`'s `loss`)* |
 | `PageRank` | `PageRank(iterations: int, damping: float = 0.85, eps: float = 1e-5)` | `learn(graph: Graph, indicator: bool = True) -> NodeEmbeddings` |
 
 *Full signature for `PprRankLearner.__new__`*  
@@ -565,26 +566,33 @@ PprRankLearner(
     walks: int,
     k: int,
     negatives: int,
-    loss: str | None = None,
+    loss: PprRankLoss | None = None,
     compression: float | None = None,
     beta: float | None = None,
     num_features: float | None = None,
     weight_decay: float | None = None,
     valid_pct: float | None = None,
-    optimizer: Optimizer | None = None,
-    temperature: float | None = None
+    optimizer: Optimizer | None = None
 )
 ```
 
-`loss` is `"listnet"` (default): cross entropy between each node's PPR list, as a distribution,
-and a softmax over its dot products with the listed nodes and the negatives.  Positives already
-predicted at least as likely as their PPR weight are skipped.  `"listmle"` is top-k ListMLE: the
-Plackett–Luce likelihood of the listed nodes coming first, in PPR order, ahead of the negatives.
-The order among the negatives isn't scored.  `"approxndcg"` (Qin, Liu and Li, 2010) optimises
-NDCG itself: one minus NDCG over the list, with the PPR weights as gains and each node's rank
-replaced by a smooth estimate, `1 + sum_j sigmoid((s_j - s_i) / temperature)`.  `temperature`
-(default 0.1) sets how closely that tracks the true rank; lower is closer but has sharper
-gradients.  CPU only.  `ppr_lists` (below) returns the lists themselves.
+`loss` is a `PprRankLoss`:
+
+* `PprRankLoss.listnet(passive: bool = True)` (default): cross entropy between each node's PPR
+  list, as a distribution, and a softmax over its dot products with the listed nodes and the
+  negatives.  `passive` skips positives already predicted at least as likely as their PPR weight.
+* `PprRankLoss.listmle()`: top-k ListMLE, the Plackett–Luce likelihood of the listed nodes coming
+  first, in PPR order, ahead of the negatives.  The order among the negatives isn't scored.
+* `PprRankLoss.approxndcg(temperature: float = 0.1)` (Qin, Liu and Li, 2010) optimises NDCG
+  itself: one minus NDCG over the list, with the PPR weights as gains and each node's rank
+  replaced by a smooth estimate, `1 + sum_j sigmoid((s_j - s_i) / temperature)`.  A lower
+  `temperature` tracks the true rank more closely but has sharper gradients.
+* `PprRankLoss.lambdarank(temperature: float = 1.0)` (Burges et al., 2006, as the loss of Wang et
+  al., 2018): a logistic loss, `ln(1 + exp((s_j - s_i) / temperature))`, on every pair of a
+  listed node and a node of lower gain, weighted by how much swapping the two at their current
+  ranks would change NDCG, so pairs near the top of the ranking carry the most gradient.
+
+CPU only.  `ppr_lists` (below) returns the lists themselves.
 
 ### Feature handling
 | Class | Constructor (Python) | Key Methods |

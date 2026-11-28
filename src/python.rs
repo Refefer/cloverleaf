@@ -2903,6 +2903,76 @@ impl NeighborhoodSampler {
     }
 }
 
+/// The listwise loss PprRankLearner trains with.
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct PprRankLoss {
+    loss: PprLoss
+}
+
+#[pymethods]
+impl PprRankLoss {
+    ///    ListNet: cross entropy between each node's PPR list, as a distribution, and a softmax
+    ///    over its dot products with the listed nodes and the negatives.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    passive : Bool - Optional
+    ///        Skip positives already predicted at least as likely as their PPR weight.  Default
+    ///        is True.
+    #[staticmethod]
+    #[pyo3(signature = (passive=None))]
+    pub fn listnet(passive: Option<bool>) -> Self {
+        PprRankLoss { loss: PprLoss::ListNet { passive: passive.unwrap_or(true), weight_decay: 0f32 } }
+    }
+
+    ///    Top-k ListMLE: the Plackett-Luce likelihood of the listed nodes coming first, in PPR
+    ///    order, ahead of the negatives.
+    #[staticmethod]
+    pub fn listmle() -> Self {
+        PprRankLoss { loss: PprLoss::ListMLE { weight_decay: 0f32 } }
+    }
+
+    ///    ApproxNDCG (Qin, Liu and Li, 2010): one minus NDCG over the list, with each node's rank
+    ///    replaced by the smooth estimate 1 + sum_j sigmoid((s_j - s_i) / temperature).
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float - Optional
+    ///        Lower tracks the true rank more closely but has sharper gradients.  Default is 0.1.
+    #[staticmethod]
+    #[pyo3(signature = (temperature=None))]
+    pub fn approxndcg(temperature: Option<f32>) -> PyResult<Self> {
+        Ok(PprRankLoss { loss: PprLoss::approx_ndcg(
+            temperature.unwrap_or(PprLoss::DEFAULT_APPROX_NDCG_TEMPERATURE), 0f32)? })
+    }
+
+    ///    LambdaRank (Burges et al., 2006), as the loss of Wang et al. (2018): a logistic loss,
+    ///    ln(1 + exp((s_j - s_i) / temperature)), on every pair of a listed node and a node of
+    ///    lower gain, weighted by how much swapping the two at their current ranks would change
+    ///    NDCG.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float - Optional
+    ///        Lower makes the pairwise loss sharper.  Default is 1.
+    #[staticmethod]
+    #[pyo3(signature = (temperature=None))]
+    pub fn lambdarank(temperature: Option<f32>) -> PyResult<Self> {
+        Ok(PprRankLoss { loss: PprLoss::lambda_rank(
+            temperature.unwrap_or(PprLoss::DEFAULT_LAMBDA_RANK_TEMPERATURE), 0f32)? })
+    }
+
+    pub fn __repr__(&self) -> String {
+        match self.loss {
+            PprLoss::ListNet { passive, .. } => format!("PprRankLoss.listnet(passive={})", if passive { "True" } else { "False" }),
+            PprLoss::ListMLE { .. } => "PprRankLoss.listmle()".to_string(),
+            PprLoss::ApproxNdcg { temperature, .. } => format!("PprRankLoss.approxndcg(temperature={})", temperature),
+            PprLoss::LambdaRank { temperature, .. } => format!("PprRankLoss.lambdarank(temperature={})", temperature)
+        }
+    }
+}
+
 /// Wraps the NeighborhoodAligner algorithm.
 #[pyclass]
 struct NeighborhoodAligner {
@@ -3620,8 +3690,8 @@ impl PprRankLearner {
     ///    negatives : Int
     ///        Number of random negatives to use.
     ///    
-    ///    loss : String - Optional
-    ///        'listnet' (default), 'listmle' or 'approxndcg'.
+    ///    loss : PprRankLoss - Optional
+    ///        PprRankLoss.listnet() (default), .listmle(), .approxndcg() or .lambdarank().
     ///    
     ///    compression : Float - Optional
     ///        This will either accentuate or depress the PPR scores for the local neighborhood.
@@ -3658,7 +3728,7 @@ impl PprRankLearner {
     ///        
     ///    
     #[new]
-    #[pyo3(signature = (alpha, batch_size, dims, passes, steps, walks, k, negatives, loss=None, compression=None, beta=None, num_features=None, weight_decay=None, valid_pct=None, optimizer=None, temperature=None))]
+    #[pyo3(signature = (alpha, batch_size, dims, passes, steps, walks, k, negatives, loss=None, compression=None, beta=None, num_features=None, weight_decay=None, valid_pct=None, optimizer=None))]
     fn new(
          // Learning rate
         alpha: f32, 
@@ -3686,7 +3756,7 @@ impl PprRankLearner {
         negatives: usize,
 
         // Loss to use
-        loss: Option<String>,
+        loss: Option<PprRankLoss>,
 
         // The PPR scores are either accentuated or depressed by the compression factor
         compression: Option<f32>,
@@ -3704,9 +3774,6 @@ impl PprRankLearner {
         // Optimizer for the feature embeddings
         optimizer: Option<OptimizerSpec>,
 
-        // ApproxNDCG's rank temperature
-        temperature: Option<f32>,
-
     ) -> PyResult<Self> {
 
         let steps = Sample::steps(steps)
@@ -3716,11 +3783,7 @@ impl PprRankLearner {
             .unwrap_or(Ok(Sample::All))
             .map_err(|_err| PyValueError::new_err("num features must be either None, or (0, N)"))?;
         let d = PprRank::new(alpha, batch_size, dims, passes, steps, walks, k, negatives);
-        let loss = match (PprLoss::from_name(loss.as_deref().unwrap_or("listnet"), weight_decay.unwrap_or(0f32))?, temperature) {
-            (PprLoss::ApproxNdcg { weight_decay, .. }, Some(t)) => PprLoss::approx_ndcg(t, weight_decay)?,
-            (_, Some(_)) => return Err(PyValueError::new_err("temperature applies only to loss \"approxndcg\"")),
-            (loss, None) => loss
-        };
+        let loss = loss.map(|l| l.loss).unwrap_or(d.loss).with_weight_decay(weight_decay.unwrap_or(0f32));
         Ok(PprRankLearner { ppr_rank: PprRank {
             loss,
             num_features,
@@ -4747,6 +4810,7 @@ fn cloverleaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NodeEmbeddings>()?;
     m.add_class::<VocabIterator>()?;
     m.add_class::<EPLoss>()?;
+    m.add_class::<PprRankLoss>()?;
     m.add_class::<OptimizerSpec>()?;
     m.add_class::<GraphAnn>()?;
     m.add_class::<EmbAnn>()?;

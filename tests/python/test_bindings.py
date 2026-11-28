@@ -549,24 +549,27 @@ def test_margin_loss_uses_at_least_one_negative():
     assert repr(cl.EPLoss.margin(1.0, 0)) == "EPLoss<MarginLoss(1.0, 1)>"
 
 
-@pytest.mark.parametrize("loss", ["ListNet", "list_mle", "mle"])
-def test_ppr_rank_rejects_unknown_losses(loss):
-    with pytest.raises(ValueError, match="listnet"):
-        cl.PprRankLearner(0.1, 2, 4, 2, 3.0, 2, 2, 1, loss=loss)
-
-
-@pytest.mark.parametrize("kwargs", [dict(loss="approxndcg"), dict(loss="approxndcg", temperature=0.5)])
-def test_ppr_rank_learns_with_approx_ndcg(graph, kwargs):
-    learner = cl.PprRankLearner(0.1, 2, 4, 2, 3.0, 2, 2, 1, valid_pct=0.0, **kwargs)
+@pytest.mark.parametrize("loss", [lambda: cl.PprRankLoss.listnet(), lambda: cl.PprRankLoss.listnet(passive=False),
+                                  lambda: cl.PprRankLoss.listmle(), lambda: cl.PprRankLoss.approxndcg(),
+                                  lambda: cl.PprRankLoss.approxndcg(0.5), lambda: cl.PprRankLoss.lambdarank(),
+                                  lambda: cl.PprRankLoss.lambdarank(temperature=0.5)])
+def test_ppr_rank_learns_with_each_loss(graph, loss):
+    learner = cl.PprRankLearner(0.1, 2, 4, 2, 3.0, 2, 2, 1, valid_pct=0.0, loss=loss(), weight_decay=0.01)
     feats = learner.learn_features(graph, cl.FeatureSet.new_from_graph(graph), indicator=False)
     assert feats.dims() == 4
 
 
-@pytest.mark.parametrize("kwargs", [dict(temperature=0.5), dict(loss="listmle", temperature=0.5),
-                                    dict(loss="approxndcg", temperature=0.0)])
-def test_ppr_rank_rejects_bad_temperatures(kwargs):
-    with pytest.raises(ValueError):
-        cl.PprRankLearner(0.1, 2, 4, 2, 3.0, 2, 2, 1, **kwargs)
+def test_ppr_rank_loss_checks_its_settings():
+    assert repr(cl.PprRankLoss.lambdarank(0.5)) == "PprRankLoss.lambdarank(temperature=0.5)"
+    assert repr(cl.PprRankLoss.listnet()) == "PprRankLoss.listnet(passive=True)"
+    for bad in [lambda: cl.PprRankLoss.lambdarank(0.0), lambda: cl.PprRankLoss.approxndcg(-1.0),
+                lambda: cl.PprRankLoss.lambdarank(float("nan"))]:
+        with pytest.raises(ValueError):
+            bad()
+    # The loss is a PprRankLoss, which carries its own settings: no names, no separate temperature.
+    for bad in [dict(loss="listnet"), dict(loss=3), dict(loss=cl.PprRankLoss.approxndcg(), temperature=0.5)]:
+        with pytest.raises(TypeError):
+            cl.PprRankLearner(0.1, 2, 4, 2, 3.0, 2, 2, 1, **bad)
 
 
 @pytest.mark.parametrize("kwargs", [dict(alpha=0.0), dict(batch_size=0), dict(dims=0), dict(valid_pct=1.0),
