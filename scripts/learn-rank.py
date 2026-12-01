@@ -80,12 +80,17 @@ def build_arg_parser():
         dest="weight_decay",
         type=float,
         default=0,
-        help="Adds l2 loss to the embeddings")
+        help="AdamW's weight decay per pass; 0 for Adam.")
 
     parser.add_argument("--loss",
-        choices=('listnet', 'listmle'),
+        choices=('listnet', 'listmle', 'approxndcg', 'lambdarank'),
         default='listnet',
-        help='Which loss to optimize.')
+        help='Which listwise loss to optimize.')
+
+    parser.add_argument("--temperature",
+        type=float,
+        required=True,
+        help="Logits are cosine similarities divided by this.")
 
     parser.add_argument("--negatives",
         dest="negatives",
@@ -150,17 +155,15 @@ def main(args):
     print("Unique Features found: {}".format(features.num_features()))
     sTime = time.time()
 
-    ppr_learner = cloverleaf.PprRankLearner(
-        alpha=args.lr,  batch_size=args.batch_size, dims=args.dims, 
-        passes=args.passes, 
-        negatives=args.negatives,
-        walks=args.walks,
-        steps=args.steps,
-        k=args.k,
-        weight_decay=args.weight_decay,
-        loss=args.loss,
-        compression=args.compression,
-        num_features=args.num_features,
+    lists = cloverleaf.PprLists(args.k, args.walks, args.steps, compression=args.compression)
+    negatives = cloverleaf.Negatives.sampled(args.negatives)
+    loss = getattr(cloverleaf.EPLoss, args.loss)(args.temperature, lists, negatives)
+    optimizer = cloverleaf.Optimizer.adamw(args.weight_decay) if args.weight_decay > 0 else cloverleaf.Optimizer.adam()
+    ppr_learner = cloverleaf.EmbeddingPropagator(
+        alpha=args.lr, loss=loss, batch_size=args.batch_size, dims=args.dims,
+        passes=args.passes,
+        max_features=args.num_features,
+        optimizer=optimizer,
         valid_pct=args.valid_pct)
 
     if args.warm_start is not None:

@@ -12,7 +12,8 @@
 //! | `FeatureSet`, `FeatureNamespace` | [`FeatureSet`], [`FeatureNamespace`] |
 //! | `NodeEmbeddings`, `NodeEmbeddingsBuilder` | [`NodeEmbeddings`], [`NodeEmbeddingsBuilder`] |
 //! | `FeatureAggregator`, `NodeEmbedder` | [`algos::aggregator::FeatureAggregator`], [`algos::aggregator::NodeEmbedder`] |
-//! | `EmbeddingPropagator`, `PprRankLearner` | [`algos::ep::EmbeddingPropagation::learn_features`], [`algos::pprrank::PprRank::learn_features`] |
+//! | `EmbeddingPropagator`, `EPLoss`, `Optimizer` | [`algos::ep::EmbeddingPropagation::learn_features`], [`algos::ep::loss::Loss`], [`algos::grad_utils::optimizer::OptimizerKind`] |
+//! | `ppr_lists`, `PprLists` | [`algos::pprrank::ppr_lists_named`], [`algos::pprrank::PprListOptions`] |
 //! | `NeighborhoodAligner`, `EmbeddingAligner` | [`algos::alignment::NeighborhoodAligner`], [`algos::emb_aligner::EmbeddingAligner`] |
 //! | `TournamentBuilder`, `LSR` | [`algos::lsr::TournamentBuilder`], [`algos::lsr::LSR::learn`] |
 //! | `PageRank`, `PolicyEvaluation` | [`algos::pagerank::PageRank::learn`], [`algos::policy_evaluation::PolicyEvaluation::optimize_rewards`] with [`algos::policy_evaluation::NodeRewards`] |

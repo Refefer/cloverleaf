@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from ep_gpu import data
+from ep_gpu import EPLoss, Negatives, data
 from ep_gpu.train import Config, train
 from ep_gpu.validation import RankingProbe, hold_out_edges
 
@@ -26,8 +26,8 @@ def test_trained_neighbours_outrank_random_nodes(tmp_path):
     valid = torch.arange(1, 40, 5)
     probe = RankingProbe.from_nodes(g, valid, positives=3, negatives=400, seed=1)
     assert len(probe) == 24
-    hr0, auc0 = probe.evaluate(train(g, Config(dims=16, passes=0, device="cpu", seed=3)), g)
-    cfg = Config(dims=16, passes=60, batch_size=8, lr=0.05, loss="starspace", gamma=0.5, negatives=3,
+    hr0, auc0 = probe.evaluate(train(g, Config(dims=16, passes=0, valid_pct=0.0, device="cpu", seed=3)), g)
+    cfg = Config(dims=16, passes=60, batch_size=8, alpha=0.05, loss=EPLoss.starspace(0.5, 3), valid_pct=0.0,
                  device="cpu", seed=3)
     hr, auc = probe.evaluate(train(g, cfg, log=lambda m: None), g)
     assert 0.3 < auc0 < 0.7, auc0              # random embeddings: about half the negatives
@@ -48,10 +48,10 @@ def test_negatives_are_drawn_from_the_neighbours_type(tmp_path):
 
 def test_validation_log_reports_the_ranking(two_cliques):
     lines = []
-    train(two_cliques, Config(dims=8, passes=2, batch_size=4, valid_pct=0.2, device="cpu"), log=lines.append)
+    train(two_cliques, Config(dims=8, passes=2, batch_size=4, alpha=0.05, valid_pct=0.2, device="cpu"), log=lines.append)
     assert all("valid hr@10" in m and " auc " in m for m in lines)
     lines.clear()
-    train(two_cliques, Config(dims=8, passes=1, batch_size=4, valid_pct=0.2, valid_negatives=0, device="cpu"),
+    train(two_cliques, Config(dims=8, passes=1, batch_size=4, alpha=0.05, valid_pct=0.2, valid_negatives=0, device="cpu"),
           log=lines.append)
     assert "hr@10" not in lines[0]
 
@@ -74,7 +74,7 @@ def test_hold_out_edges_removes_both_directions_and_nothing_else(two_cliques):
 
 def test_training_with_held_out_edges_reports_their_ranking(two_cliques):
     lines = []
-    train(two_cliques, Config(dims=8, passes=2, batch_size=4, valid_edges=0.1, device="cpu"), log=lines.append)
+    train(two_cliques, Config(dims=8, passes=2, batch_size=4, alpha=0.05, valid_pct=0.0, valid_edges=0.1, device="cpu"), log=lines.append)
     assert all("held-out edges hr@10" in m and "valid " not in m.split("held-out")[0][-8:] for m in lines)
     with pytest.raises(ValueError, match="valid_edges"):
         train(two_cliques, Config(dims=4, passes=1, valid_edges=1.0, device="cpu"), log=lambda m: None)
@@ -89,21 +89,69 @@ def test_are_neighbours(two_cliques):
         [[True, True, False], [False, False, True], [True, False, True]]
 
 
-def test_infonce_and_starspace_ignore_excluded_negatives():
+def test_infonce_ignores_excluded_negatives():
     from ep_gpu import losses
     pos = torch.tensor([0.5, 0.5])
     neg = torch.tensor([[0.9, 0.0], [0.9, 0.0]])
-    keep_all = losses.infonce_from_similarities(pos, neg, 0.1)
-    drop_close = losses.infonce_from_similarities(pos, neg, 0.1, torch.tensor([[True, False], [False, False]]))
+    keep_all = losses.infonce(pos, neg, 0.1)
+    drop_close = losses.infonce(pos, neg, 0.1, torch.tensor([[True, False], [False, False]]))
     assert drop_close[0] < keep_all[0] and drop_close[1] == keep_all[1]
-    hinge = losses.starspace_from_similarities(pos, neg, 0.2, torch.tensor([[True, False], [False, False]]))
-    assert hinge[0] == 0 and hinge[1] > 0      # only the close negative violated the margin
 
 
-@pytest.mark.parametrize("kwargs", [dict(pool_negatives=True), dict(negatives=4), dict(negatives=4, negative_pool=0)])
-def test_masked_and_mixed_infonce_trains(two_cliques, kwargs):
-    cfg = Config(dims=16, passes=40, batch_size=4, lr=0.1, loss="infonce", gamma=0.2, mask_neighbours=True,
-                 starspace_weight=0.5, device="cpu", seed=3, **kwargs)
+def test_masking_neighbours_excludes_them_from_the_softmax(two_cliques, monkeypatch):
+    """With mask_neighbours, a negative that is one of the anchor's neighbours (or the anchor)
+    doesn't count; without it, only the anchor itself is left out."""
+    import importlib
+    from ep_gpu import losses, sampling
+    trainer = importlib.import_module("ep_gpu.train")
+    g = two_cliques
+    nodes = torch.arange(g.num_nodes)
+    forced = torch.stack([(nodes + 1) % 10 + nodes // 10 * 10, (nodes + 10) % 20, nodes], 1)   # neighbour, far, itself
+    monkeypatch.setattr(sampling, "random_negatives", lambda *a, **kw: forced)
+    seen = {}
+    real = losses.infonce
+    monkeypatch.setattr(losses, "infonce", lambda p, n, t, exclude=None: (seen.update(exclude=exclude), real(p, n, t, exclude))[1])
+    keys = sampling.edge_keys(g)
+    for mask in (True, False):
+        cfg = Config(dims=8, loss=EPLoss.infonce(0.2, Negatives.sampled(3), mask_neighbours=mask), valid_pct=0.0,
+                     device="cpu")
+        model, _, _ = trainer.build(cfg, g.num_features, torch.device("cpu"))
+        trainer.reconstruction_loss(model, g, nodes, cfg, torch.Generator().manual_seed(0), trainer.Context.build(g, cfg))
+        expected = forced == nodes[:, None]
+        if mask:
+            expected = expected | sampling.are_neighbours(keys, g.num_nodes, nodes, forced)
+            assert expected[:, 0].all() and not expected[2, 1]
+        assert torch.equal(seen["exclude"], expected)
+
+
+def test_whole_pool_infonce_excludes_the_anchor_and_masked_neighbours(two_cliques, monkeypatch):
+    import importlib
+    from ep_gpu import losses, sampling
+    trainer = importlib.import_module("ep_gpu.train")
+    g = two_cliques
+    nodes = torch.arange(g.num_nodes)
+    pool = torch.tensor([0, 1, 5, 12, 12, 19])
+    monkeypatch.setattr(sampling, "draw_pool", lambda *a, **kw: pool)
+    seen = {}
+    real = losses.infonce
+    monkeypatch.setattr(losses, "infonce", lambda p, n, t, exclude=None: (seen.update(exclude=exclude, neg=n), real(p, n, t, exclude))[1])
+    keys = sampling.edge_keys(g)
+    for mask in (True, False):
+        cfg = Config(dims=8, loss=EPLoss.infonce(0.2, Negatives.pool(6), mask_neighbours=mask), valid_pct=0.0,
+                     device="cpu")
+        model, _, _ = trainer.build(cfg, g.num_features, torch.device("cpu"))
+        trainer.reconstruction_loss(model, g, nodes, cfg, torch.Generator().manual_seed(0), trainer.Context.build(g, cfg))
+        pool_ids = pool[None, :].expand(g.num_nodes, -1)
+        expected = pool_ids == nodes[:, None]
+        if mask:
+            expected = expected | sampling.are_neighbours(keys, g.num_nodes, nodes, pool_ids)
+        assert seen["neg"].shape == (g.num_nodes, 6) and torch.equal(seen["exclude"], expected)
+
+
+@pytest.mark.parametrize("negatives", [Negatives.pool(16), Negatives.sampled(4)])
+def test_masked_infonce_trains(two_cliques, negatives):
+    cfg = Config(dims=16, passes=40, batch_size=4, alpha=0.1, loss=EPLoss.infonce(0.2, negatives, mask_neighbours=True),
+                 valid_pct=0.0, device="cpu", seed=3)
     from ep_gpu.train import node_embeddings
     emb = torch.nn.functional.normalize(node_embeddings(train(two_cliques, cfg, log=lambda m: None), two_cliques), dim=1)
     d = 1 - emb @ emb.T
@@ -112,7 +160,8 @@ def test_masked_and_mixed_infonce_trains(two_cliques, kwargs):
 
 def test_keep_best_probe_restores_the_best_pass(two_cliques):
     lines = []
-    cfg = Config(dims=8, passes=6, batch_size=4, lr=0.05, valid_edges=0.1, keep_best_probe=True, device="cpu", seed=2)
+    cfg = Config(dims=8, passes=6, batch_size=4, alpha=0.05, valid_pct=0.0, valid_edges=0.1, keep_best_probe=True,
+                 device="cpu", seed=2)
     model = train(two_cliques, cfg, log=lines.append)
     hrs = [float(m.split("hr@10 ")[1].split()[0]) for m in lines if m.startswith("pass")]
     kept = [m for m in lines if m.startswith("kept pass")]
@@ -121,8 +170,7 @@ def test_keep_best_probe_restores_the_best_pass(two_cliques):
     assert hrs[best_pass - 1] == max(hrs)
 
 
-@pytest.mark.parametrize("kwargs", [dict(loss="starspace", mask_neighbours=True), dict(loss="infonce", starspace_weight=1.5),
-                                    dict(keep_best_probe=True, valid_negatives=0)])
-def test_infonce_options_are_checked(two_cliques, kwargs):
+def test_keep_best_probe_needs_the_ranking_check(two_cliques):
     with pytest.raises(ValueError):
-        train(two_cliques, Config(dims=4, passes=1, device="cpu", **kwargs), log=lambda m: None)
+        train(two_cliques, Config(dims=4, passes=1, keep_best_probe=True, valid_negatives=0, device="cpu"),
+              log=lambda m: None)

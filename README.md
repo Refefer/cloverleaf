@@ -321,11 +321,33 @@ The result of the optimization phase is feature embeddings, which can be used to
 
 Neighborhood alignment (`NeighborhoodAligner`) then pulls each node towards its neighbors.  By default those are its direct neighbors; `sampler=NeighborhoodSampler.ppr(2)` aligns it toward its personalised PageRank neighbourhood instead (here, walks of two steps), which reaches past the nodes it shares an edge with.  A new node has no neighbors, so `EmbeddingAligner` places it in the aligned space from its nearest nodes: `method="distances"` keeps its distances to them, and `method="mean_shift"` moves it as they moved on average.  Mean shift with training queries as the anchors works well for new search queries.  Both aligners average in Euclidean space: use them with Euclidean embeddings, and Poincaré ones unaligned (they already place nodes by their neighbourhoods).
 
-For large graphs, the GPU trainer in `gpu/` trains the same averaged and attention models, in Euclidean space or the Poincaré ball, much faster, and its output loads straight into the classes above.  It also has losses, pooling variants and schedules the CPU trainer doesn't; [gpu/README.md](gpu/README.md) gives guidance on choosing a configuration for a task.
+For large graphs, the GPU trainer in `gpu/` trains the same models, with the same losses, optimizers and options, much faster, and its output loads straight into the classes above; [gpu/README.md](gpu/README.md) gives guidance on choosing a configuration for a task.  A model's configuration moves between the two as plain settings: `ep.settings()` returns a dict keyed by the constructor's keywords, with the loss, optimizer and loss weighting as dicts with a `"type"` (`{"type": "starspace", "gamma": 0.5, "negatives": 5}`), and `EmbeddingPropagator.from_settings(settings)` builds the propagator back.  It is plain enough to write as JSON, and is what the GPU trainer saves next to a model.
+
+#### Losses
+
+`loss` is a `cloverleaf.EPLoss`, which carries its own settings:
+
+* `EPLoss.margin(gamma, negatives)` (the paper's), `EPLoss.starspace(gamma, negatives)`, `EPLoss.contrastive(positive_margin, negative_margin, negatives)`, `EPLoss.rank(tau, negatives)`, `EPLoss.rankspace(tau, negatives)` and `EPLoss.ppr(gamma, negatives, restart_p)` compare each node with the reconstruction from its neighbors and with `negatives` random nodes.
+* `EPLoss.infonce(temperature, negatives, mask_neighbours=False)` is the softmax form: `-log softmax([s(h, t), s(h, u_1), ..., s(h, u_K)] / temperature)[0]`, with `s` cosine similarity (negative hyperbolic distance in the Poincaré ball), `t` the reconstruction and `u` the negatives.  A negative that is the node itself, or with `mask_neighbours` one of its neighbors, is left out.
+* `EPLoss.listnet(temperature, lists, negatives, passive=False, sample=None)`, `EPLoss.listmle(...)`, `EPLoss.approxndcg(...)` and `EPLoss.lambdarank(...)` are listwise losses over each node's personalised PageRank list, for relevance beyond direct neighbors.  They have no reconstruction: a node's own embedding is scored against the embedding of every node on its list and of every negative, `logit = s(h, x) / temperature`, the listed nodes first, in list order.  A negative that is the node itself or on its list is left out, and a node with an empty list contributes nothing.
+    * ListNet is the cross entropy between the list's weights and one softmax over the logits; `passive` skips listed nodes already predicted more likely than their weight.
+    * ListMLE is top-k ListMLE: the Plackett–Luce likelihood of the listed nodes coming first, in list order, ahead of the negatives.  The order among the negatives isn't scored.
+    * ApproxNDCG (Qin, Liu and Li, 2010) optimises NDCG itself: one minus NDCG, with the list's weights as gains (`2^w - 1`) and each listed node's rank the smooth estimate `1 + sum_j sigmoid(logit_j - logit_i)`.  A lower temperature tracks the true rank more closely but has sharper gradients.
+    * LambdaRank (Burges et al., 2006, as the loss of Wang et al., 2018) is a logistic loss, `ln(1 + exp(logit_j - logit_i))`, on every pair of a listed node and a node of lower gain, weighted by how much swapping the two at their current ranks would change NDCG, so pairs near the top of the ranking carry the most gradient.
+
+  `lists` is a `PprLists(k, walks, steps, beta=0.8, compression=1.0, other_type_only=False)`: the lists are built once before training, as `ppr_lists` builds them.  `sample=ListSample.by_weight(m)` or `ListSample.uniform(m)` scores only `m` of a list's entries each time the node is used, drawn without replacement (in proportion to weight, or uniformly), kept in list order with their weights renormalised.
+
+The InfoNCE and listwise losses take their negatives as a `Negatives`: `Negatives.sampled(n)` draws `n` random nodes per node, as the other losses do, and `Negatives.pool(size)` scores every node of a pool of `size` nodes drawn afresh for each batch (in equal shares per type with `negative_types`).  A pool gives each node far more negatives, at a matching cost: on CPU every pool node is embedded for every node of the batch.  Random-walk and nearest hard negatives don't apply to the listwise losses.
+
+```python
+lists = cl.PprLists(k=20, walks=1000, steps=0.3, other_type_only=True)
+loss = cl.EPLoss.lambdarank(0.1, lists, cl.Negatives.sampled(20), sample=cl.ListSample.by_weight(8))
+ep = cl.EmbeddingPropagator(loss=loss, dims=64, negative_types="query=product;product=query")
+```
 
 #### The Poincaré ball
 
-With `geometry="poincare"`, a node's pooled features are read as a tangent vector at the origin of the Poincaré ball of curvature `-curvature` and mapped into the ball, `exp0(v) = tanh(sqrt(c)|v|) v / (sqrt(c)|v|)`; pairs are compared by hyperbolic distance.  The margin and PPR losses use that distance and StarSpace uses it as its similarity (so `gamma` is in distance units); the rank and contrastive losses need Euclidean space.  Distance grows exponentially towards the ball's edge, so general nodes can sit near the origin and specific ones further out, and hierarchies fit in few dimensions.  The arithmetic matches the GPU trainer's, clamps included, so embeddings from either side embed and score the same way.
+With `geometry="poincare"`, a node's pooled features are read as a tangent vector at the origin of the Poincaré ball of curvature `-curvature` and mapped into the ball, `exp0(v) = tanh(sqrt(c)|v|) v / (sqrt(c)|v|)`; pairs are compared by hyperbolic distance.  The margin and PPR losses use that distance, and StarSpace, InfoNCE and the listwise losses use it as their similarity (so `gamma` and `temperature` are in distance units); the rank and contrastive losses need Euclidean space.  Distance grows exponentially towards the ball's edge, so general nodes can sit near the origin and specific ones further out, and hierarchies fit in few dimensions.  The arithmetic matches the GPU trainer's, clamps included, so embeddings from either side embed and score the same way.
 
 ```python
 ep = cl.EmbeddingPropagator(loss=cl.EPLoss.starspace(1.0, 12), dims=64, geometry="poincare", curvature=0.3)
@@ -344,7 +366,7 @@ Train in the ball with a much smaller `alpha` than in Euclidean space, around 0.
 
 #### Parameters
 1. `alpha` - Learning rate for the optimization step.
-2. `loss` - one of cloverleaf.EPLoss - margin, contrastive, starspace, rank, rankspace, ppr.
+2. `loss` - one of cloverleaf.EPLoss - margin, contrastive, starspace, rank, rankspace, ppr, infonce, listnet, listmle, approxndcg, lambdarank (see Losses above).
 3. `batch_size` - Number of examples to use per update step.
 4. `dims` - Dimension size of each feature.
 5. `passes` - Number of epochs to train the feature embeddings.
@@ -355,16 +377,20 @@ Train in the ball with a much smaller `alpha` than in Euclidean space, around 0.
 10. `update_frequency` - "batch" (an update after every batch) or "epoch" (gradients summed over a pass, one update at its end).
 11. `noise` - Adds gradient noise to the updates; likely to be removed in the future.
 12. `hard_negatives` - Computes hard negatives through a fixed random walk from the anchor node, providing a similar but non-neighbor to the node.
-    * `nearest_negatives` - Instead, hard negatives from the embeddings themselves: each batch embeds `negative_pool` candidate nodes (default 2048), and every node adds the `nearest_negatives` candidates nearest its reconstruction to the loss's random negatives, never itself or its own neighbors (the nearest nodes are often real neighbors, and pushing them away would fight the positive term).  Margin and StarSpace losses only.  The GPU trainer's `--hard-negatives`.
+    * `nearest_negatives` - Instead, hard negatives from the embeddings themselves: each batch embeds `negative_pool` candidate nodes (default 2048), and every node adds the `nearest_negatives` candidates nearest its reconstruction to the loss's random negatives, never itself or its own neighbors (the nearest nodes are often real neighbors, and pushing them away would fight the positive term).  Margin and StarSpace losses only.
     * `negative_types` - Which node types each node type's negatives may be, as `"query=product;product=query"`; types left out may draw any type.  Each allowed type is equally likely however rare, and nearest negatives respect it too.  On a bipartite graph, giving each side the other side's nodes as negatives trains the ranking retrieval uses.  Needs node types, so it works with `learn_features`.
 13. `valid_pct` - Percentage of nodes in the graph to use for validation.  Validation nodes are never anchors, but they are drawn as negatives like any other node.
-14. `optimizer` - `cloverleaf.Optimizer.adam()` (default) or `cloverleaf.Optimizer.adamw(weight_decay)`.  AdamW's decay is per pass: at the end of each pass every feature embedding is multiplied by `exp(-weight_decay)` (scaled down along with the learning rate schedule), however many updates the pass had.  Default `weight_decay` 0.001.
+14. `optimizer` - `cloverleaf.Optimizer.adam()` (default), `cloverleaf.Optimizer.adamw(weight_decay)`, `cloverleaf.Optimizer.rowwise_adam()` or `cloverleaf.Optimizer.rowwise_adagrad()`.  The row-wise optimizers keep less state, which is what limits the largest graphs: Adam keeps two more tables the size of the feature embeddings; row-wise Adam keeps Adam's first moment but one second moment per feature (the running mean of the gradient's mean square), and row-wise Adagrad only one accumulator per feature (`v += mean(g^2)`, step `alpha * g / (sqrt(v) + eps)`).  All of them touch only the features a batch has a gradient for.  AdamW's decay is per pass: at the end of each pass every feature embedding is multiplied by `exp(-weight_decay)` (scaled down along with the learning rate schedule), however many updates the pass had.  Default `weight_decay` 0.001.
 15. `lr_schedule` - `"cosine"` (default) warms the learning rate up over the first 20% of updates, then decays it along a cosine; `"constant"` keeps it at `alpha`, as in the paper.
 16. `init` - `"unit"` (default) starts each feature embedding as a random unit vector; `"glorot"` uses Glorot uniform, as in the paper.
 17. `update_frequency` - `"batch"` (default) updates the embeddings after every batch; `"epoch"` still processes batches, but sums their gradients over the pass and applies one update at the end.  That gives `passes` updates in total, so it usually wants a larger `alpha` or more passes, and it keeps an extra gradient table the size of the feature embeddings.  It works best on dense graphs: with an average degree in the tens, a node's features get a gradient in dozens of batches a pass, and summing them removes the noise of that many small steps.  On the EP paper's benchmarks (see `examples/ep_paper`) it gained 1–8 points of F1 on BlogCatalog, PPI and POS (average degree 19–65) at `alpha` 0.01–0.05, and lost 1–2 points of accuracy on Cora, Citeseer and Pubmed (average degree under 5), where `"batch"` is the better choice.  On nodes unseen during training the gains held on BlogCatalog and PPI but not POS, and epoch updates peaked after about 100 passes, so choose `passes` on a held-out split.
 18. `geometry` - `"euclidean"` (default) or `"poincare"`: the space node embeddings live in (see above).
 19. `curvature` - The Poincaré ball's curvature magnitude (default 1); lower is flatter.
 20. `max_tangent_norm` - Poincaré only: clips the pooled tangent vector to this norm before the map, keeping points away from the ball's edge.
+21. `embedding_dropout` - In training, drops each coordinate of a feature's embedding with this probability (scaling the rest by `1 / (1 - p)`) before it is pooled, with a fresh mask for every occurrence of the feature.  With attention it applies where the embedding enters the mean; the projections read it whole.  Default 0.
+22. `attention_dropout` - Attention only: in training, drops each coordinate of the attention term with this probability before it is added to the features' mean.  Default 0.  The validation loss is computed without either dropout.
+
+Features loaded with `FeatureNamespace.node_type_and_shared(shared)` train as offsets: each token's node-type features start at zero rather than at random (unless feature embeddings are passed in to continue from), so a query word and the same word in a title start out identical, at their shared feature, and drift apart only as training needs.  The features of nodes that had none (`fill_missing_nodes`) start random as usual.
 
 #### Example
 
@@ -551,40 +577,9 @@ A simple random projection based ANN method which can be consumed directly or in
 ### Ranking & PageRank
 | Class | Constructor (Python) | Key Methods |
 |-------|----------------------|-------------|
-| `PprRankLearner` | See full signature below* | `learn_features(graph: Graph, features: FeatureSet, feature_embeddings: NodeEmbeddings \| None = None, indicator: bool = True, seed: int \| None = None) -> NodeEmbeddings` |
 | `PageRank` | `PageRank(iterations: int, damping: float = 0.85, eps: float = 1e-5)` | `learn(graph: Graph, indicator: bool = True) -> NodeEmbeddings` |
 
-*Full signature for `PprRankLearner.__new__`*  
-```python
-PprRankLearner(
-    alpha: float,
-    batch_size: int,
-    dims: int,
-    passes: int,
-    steps: float,
-    walks: int,
-    k: int,
-    negatives: int,
-    loss: str | None = None,
-    compression: float | None = None,
-    beta: float | None = None,
-    num_features: float | None = None,
-    weight_decay: float | None = None,
-    valid_pct: float | None = None,
-    optimizer: Optimizer | None = None,
-    temperature: float | None = None
-)
-```
-
-`loss` is `"listnet"` (default): cross entropy between each node's PPR list, as a distribution,
-and a softmax over its dot products with the listed nodes and the negatives.  Positives already
-predicted at least as likely as their PPR weight are skipped.  `"listmle"` is top-k ListMLE: the
-Plackett–Luce likelihood of the listed nodes coming first, in PPR order, ahead of the negatives.
-The order among the negatives isn't scored.  `"approxndcg"` (Qin, Liu and Li, 2010) optimises
-NDCG itself: one minus NDCG over the list, with the PPR weights as gains and each node's rank
-replaced by a smooth estimate, `1 + sum_j sigmoid((s_j - s_i) / temperature)`.  `temperature`
-(default 0.1) sets how closely that tracks the true rank; lower is closer but has sharper
-gradients.  CPU only.  `ppr_lists` (below) returns the lists themselves.
+Ranking losses over personalised PageRank lists (ListNet, ListMLE, ApproxNDCG, LambdaRank) are `EmbeddingPropagator` losses: see `EPLoss` under Embedding Core.
 
 ### Feature handling
 | Class | Constructor (Python) | Key Methods |
@@ -600,12 +595,18 @@ gradients.  CPU only.  `ppr_lists` (below) returns the lists themselves.
 |-------|----------------------|-------------|
 | `NodeEmbeddings` | • `NodeEmbeddings.new(graph: Graph, dims: int, distance: Distance)`<br>• `NodeEmbeddings.new_from_list(list: list[tuple[tuple[str,str], list[float]]], distance: Distance)` | `contains(node: tuple[str,str]) -> bool`<br>`get_embedding(node: tuple[str,str]) -> list[float]`<br>`set_embedding(node: tuple[str,str], embedding: list[float])`<br>`nearest_neighbor(emb: list[float], k: int, filter_type: str \| list[str] \| None = None) -> list[tuple[tuple[str,str], float]]`<br>`compute_distance(e1: Query, e2: Query) -> float`<br>`l2norm()`<br>`save(path: str, comp_level: int \| None = None)`<br>`load(path: str, distance: Distance \| None = None, filter_type: ... ) -> NodeEmbeddings` |
 | `write_embeddings` (function) | `write_embeddings(path: str, keys: list[tuple[str,str]] \| Graph \| FeatureSet, embeddings: 2-D float32 array, comp_level: int \| None = None)` (a Graph or FeatureSet supplies its nodes' or features' keys in id order) | Writes embeddings made outside cloverleaf (e.g. a numpy array, or a PyTorch tensor via `.cpu().numpy()`) in the format `NodeEmbeddings.load` reads, formatting rows in parallel. |
-| `ppr_lists` (function) | `ppr_lists(graph: Graph, k: int, walks: int, steps: float, beta: float = 0.8, compression: float = 1.0, other_type_only: bool = False, seed: int \| None = None, indicator: bool = True) -> tuple[bytes, bytes]` | Every node's top-k personalised PageRank list, as `PprRankLearner` trains on: little-endian int64 node ids and float32 weights, `graph.nodes() * k` of each, for `numpy.frombuffer(...).reshape(-1, k)`. `other_type_only` keeps only nodes of a different type from the start node. |
-| `EmbeddingPropagator` | See full signature below* (many optional arguments) | `learn_features(graph: Graph, features: FeatureSet, feature_embeddings: NodeEmbeddings \| None = None) -> NodeEmbeddings` |
+| `ppr_lists` (function) | `ppr_lists(graph: Graph, k: int, walks: int, steps: float, beta: float = 0.8, compression: float = 1.0, other_type_only: bool = False, seed: int \| None = None, indicator: bool = True) -> tuple[bytes, bytes]` | Every node's top-k personalised PageRank list, as the listwise losses train on: little-endian int64 node ids and float32 weights, `graph.nodes() * k` of each, for `numpy.frombuffer(...).reshape(-1, k)`. `other_type_only` keeps only nodes of a different type from the start node. |
+| `EmbeddingPropagator` | See full signature below* (many optional arguments)<br>`EmbeddingPropagator.from_settings(settings: dict, indicator: bool = True)` | `learn_features(graph: Graph, features: FeatureSet, feature_embeddings: NodeEmbeddings \| None = None, aggregator: FeatureAggregator \| None = None) -> NodeEmbeddings`<br>`feature_aggregator() -> FeatureAggregator`<br>`settings() -> dict` (the constructor's keywords as plain values; `from_settings` reads it back, rejecting unknown keys) |
+| `EPLoss` | `EPLoss.margin(gamma: float, negatives: int = 1)`<br>`EPLoss.contrastive(positive_margin: float, negative_margin: float, negatives: int)`<br>`EPLoss.starspace(gamma: float, negatives: int)`<br>`EPLoss.rank(tau: float, negatives: int)`<br>`EPLoss.rankspace(tau: float, negatives: int)`<br>`EPLoss.ppr(gamma: float, negatives: int, restart_p: float)`<br>`EPLoss.infonce(temperature: float, negatives: Negatives, mask_neighbours: bool = False)`<br>`EPLoss.listnet(temperature: float, lists: PprLists, negatives: Negatives, passive: bool = False, sample: ListSample \| None = None)`<br>`EPLoss.listmle(temperature: float, lists: PprLists, negatives: Negatives, sample: ListSample \| None = None)`<br>`EPLoss.approxndcg(...)`, `EPLoss.lambdarank(...)` (as `listmle`) | `value_and_grads(reconstruction: list[float], node: list[float], negatives: list[list[float]], geometry: str = "euclidean", curvature: float \| None = None, max_tangent_norm: float \| None = None, excluded: list[bool] \| None = None) -> (loss, d_reconstruction, d_node, d_negatives)`<br>`list_value_and_grads(node: list[float], items: list[list[float]], weights: list[float], geometry=..., curvature=..., max_tangent_norm=..., excluded=None) -> (loss, d_node, d_items)` (listwise losses; items are the listed nodes, then the negatives)<br>The loss of one node from pooled vectors, and its gradients, exactly as training computes them. |
+| `Negatives` | `Negatives.sampled(n: int)`<br>`Negatives.pool(size: int)` | *(the InfoNCE and listwise losses' negatives)* |
+| `PprLists` | `PprLists(k: int, walks: int, steps: float, beta: float = 0.8, compression: float = 1.0, other_type_only: bool = False)` | *(the lists a listwise loss trains on; built as `ppr_lists` builds them)* |
+| `ListSample` | `ListSample.by_weight(m: int)`<br>`ListSample.uniform(m: int)` | *(how many of a list's entries a listwise loss scores per use)* |
+| `Optimizer` | `Optimizer.adam()`<br>`Optimizer.adamw(weight_decay: float = 0.001)`<br>`Optimizer.rowwise_adam()`<br>`Optimizer.rowwise_adagrad()` | `apply(weights: list[list[float]], updates: list[dict[int, list[float]]], alpha: float) -> list[list[float]]` (the weights after each sparse update in turn; update `i` is step `i + 1`) |
+| `learning_rate` (function) | `learning_rate(schedule: str, alpha: float, step: int, total: int) -> float` | The learning rate `EmbeddingPropagator` uses at update `step` (from 1) of `total`, for `lr_schedule` "cosine" or "constant". |
 | `NodeEmbedder` | `NodeEmbedder(feat_agg: FeatureAggregator)` | `embed_feature_set(feat_set: FeatureSet, feature_embeddings: NodeEmbeddings) -> NodeEmbeddings`<br>`embed_adhoc(features: list[tuple[str,str]], feature_embeddings: NodeEmbeddings, strict: bool = True) -> list[float]` |
 | `EmbeddingAligner` | `EmbeddingAligner(num_nodes: int, random_nodes: int = 0, alpha: float = 0.1, error: float = 0.01, max_iters: int = 10, method: str = "distances")` | (see methods above) |
 
-*Full signature for `EmbeddingPropagator.__new__` includes optional arguments such as `alpha`, `loss`, `batch_size`, `dims`, `passes`, `seed`, `max_nodes`, `weighted_neighbor_sampling`, `weighted_neighbor_averaging`, `max_features`, `loss_weighting`, `valid_pct`, `hard_negatives`, `nearest_negatives`, `negative_pool`, `negative_types`, `indicator`, `attention_heads`, `dense_alpha`, `noise`, `optimizer`, `lr_schedule`, `init`, `update_frequency`, `geometry`, `curvature`, `max_tangent_norm` (all default to sensible values).*
+*Full signature for `EmbeddingPropagator.__new__` includes optional arguments such as `alpha`, `loss`, `batch_size`, `dims`, `passes`, `seed`, `max_nodes`, `weighted_neighbor_sampling`, `weighted_neighbor_averaging`, `max_features`, `loss_weighting`, `valid_pct`, `hard_negatives`, `nearest_negatives`, `negative_pool`, `negative_types`, `indicator`, `attention_heads`, `dense_alpha`, `noise`, `optimizer`, `lr_schedule`, `init`, `update_frequency`, `geometry`, `curvature`, `max_tangent_norm`, `embedding_dropout`, `attention_dropout` (all default to sensible values).*
 
 ### ANN utilities
 | Class | Constructor (Python) | Key Methods |

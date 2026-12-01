@@ -3,6 +3,8 @@
 //! ([`HardNegatives`]), either from random walks or the nearest nodes in a per-batch pool.
 //!
 //! These match the GPU trainer's `negative_types`, `hard_negatives` and `negative_pool` options.
+//! `NegativePool` is the per-batch pool the InfoNCE and listwise losses score every node of
+//! ([`Negatives::Pool`](super::loss::Negatives)).
 use std::fmt;
 use std::str::FromStr;
 
@@ -18,7 +20,7 @@ use crate::geometry::Geometry;
 use crate::graph::{Graph as CGraph, NodeID};
 use crate::vocab::Vocab;
 use crate::algos::grad_utils::node_sampler::{NegativeSource, NodeSampler, RandomWalkHardSampler};
-use super::model::Model;
+use super::model::{Mode, Model};
 
 /// Which node types each anchor type's negatives may be, as `"query=product;product=query"`:
 /// `;` separates anchor types, `,` the types each may draw.  Anchor types left out may draw any
@@ -253,6 +255,48 @@ impl <'a, 'b> NodeSampler for RandomNegatives<'a, 'b> {
     }
 }
 
+/// Draws a batch's pool of `size` candidate negatives: by type in equal shares with `types`,
+/// else uniformly from the graph's `num_nodes` nodes.  With replacement, so a node can be drawn
+/// twice.
+fn draw_pool(size: usize, types: Option<&TypedNodes>, num_nodes: usize, rng: &mut impl Rng) -> Vec<NodeID> {
+    match types {
+        Some(t) => {
+            let share = (size + t.used.len() - 1) / t.used.len();
+            t.used.iter().flat_map(|ty| {
+                let m = &t.members[*ty];
+                let dist = Uniform::new(0, m.len());
+                (0..share).map(|_| m[dist.sample(rng)]).collect::<Vec<_>>()
+            }).take(size).collect()
+        },
+        None => {
+            let dist = Uniform::new(0, num_nodes);
+            (0..size).map(|_| dist.sample(rng)).collect()
+        }
+    }
+}
+
+/// A batch's pool of candidate negatives, every admissible one of which a loss scores
+/// ([`Negatives::Pool`](super::loss::Negatives)).  Drawn as `HardPool`'s nodes are.
+pub(crate) struct NegativePool<'a, 'b> {
+    nodes: Vec<NodeID>,
+    types: Option<&'b TypedNodes<'a>>
+}
+
+impl <'a, 'b> NegativePool<'a, 'b> {
+    pub(crate) fn draw(size: usize, types: Option<&'b TypedNodes<'a>>, num_nodes: usize, seed: u64) -> Self {
+        let mut rng = XorShiftRng::seed_from_u64(seed);
+        NegativePool { nodes: draw_pool(size, types, num_nodes, &mut rng), types }
+    }
+
+    /// The pool's nodes `anchor` may use: not itself, and not of a type it may not draw.
+    pub(crate) fn candidates(&self, anchor: NodeID) -> impl Iterator<Item=NodeID> + '_ {
+        let types = self.types.map(|t| (t, t.type_of(anchor)));
+        self.nodes.iter().cloned().filter(move |node| {
+            *node != anchor && types.map(|(t, at)| t.may_draw(at, t.type_of(*node))).unwrap_or(true)
+        })
+    }
+}
+
 /// A batch's pool of embedded candidate nodes for nearest hard negatives.
 pub(crate) struct HardPool<'a, 'b> {
     k: usize,
@@ -278,23 +322,12 @@ impl <'a, 'b> HardPool<'a, 'b> {
         seed: u64
     ) -> Self {
         let mut rng = XorShiftRng::seed_from_u64(seed);
-        let nodes: Vec<NodeID> = match types {
-            Some(t) => {
-                let share = (nearest.pool + t.used.len() - 1) / t.used.len();
-                t.used.iter().flat_map(|ty| {
-                    let m = &t.members[*ty];
-                    let dist = Uniform::new(0, m.len());
-                    (0..share).map(|_| m[dist.sample(&mut rng)]).collect::<Vec<_>>()
-                }).take(nearest.pool).collect()
-            },
-            None => {
-                let dist = Uniform::new(0, num_nodes);
-                (0..nearest.pool).map(|_| dist.sample(&mut rng)).collect()
-            }
-        };
+        let nodes = draw_pool(nearest.pool, types, num_nodes, &mut rng);
         let rows: Vec<Vec<f32>> = nodes.par_iter().enumerate().map(|(i, node)| {
             let mut rng = XorShiftRng::seed_from_u64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let params = model.params();
+            // Without dropout: the pool only picks which nodes are nearest.  The chosen ones are
+            // embedded again for the loss, as any negative is.
+            let params = model.params(Mode::Evaluate);
             let (_, emb) = model.construct_node_embedding(&params, *node, 1f32, features, feature_embeddings, &mut rng);
             let mut v = emb.value().to_vec();
             geometry.to_space(&mut v);
@@ -407,6 +440,35 @@ mod tests {
         pool.nearest(&graph, 0, &[0., 0.], &Geometry::Euclidean, &mut out);
         out.sort();
         assert_eq!(out, vec![1, 7]);
+    }
+
+    /// A loss's pool gives each anchor every pool node but itself and types it may not draw,
+    /// repeats included; typed pools take equal shares of each drawable type.
+    #[test]
+    fn test_negative_pool_candidates() {
+        let vocab = typed_vocab();
+        let pool = NegativePool { nodes: vec![0, 1, 6, 6, 10], types: None };
+        assert_eq!(pool.candidates(0).collect::<Vec<_>>(), vec![1, 6, 6, 10]);
+        assert_eq!(pool.candidates(6).collect::<Vec<_>>(), vec![0, 1, 10]);
+
+        let spec: NegativeTypes = "query=product".parse().unwrap();
+        let types = TypedNodes::new(&spec, &vocab).unwrap();
+        let pool = NegativePool { nodes: vec![0, 1, 6, 6, 10], types: Some(&types) };
+        assert_eq!(pool.candidates(0).collect::<Vec<_>>(), vec![6, 6], "a query draws products only");
+        assert_eq!(pool.candidates(6).collect::<Vec<_>>(), vec![0, 1, 10], "products draw anything");
+
+        // Drawn: the requested size, in equal shares per type (queries, products, brands).
+        let drawn = NegativePool::draw(9, Some(&types), vocab.len(), 7);
+        let kind = |n: &NodeID| vocab.get_node_type(*n).unwrap().as_str().to_string();
+        assert_eq!(drawn.nodes.len(), 9);
+        for t in ["query", "product", "brand"] {
+            assert_eq!(drawn.nodes.iter().filter(|n| kind(n) == t).count(), 3, "{}", t);
+        }
+        let uniform = NegativePool::draw(500, None, vocab.len(), 7);
+        let mut seen = uniform.nodes.clone();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, (0..vocab.len()).collect::<Vec<_>>());
     }
 
     /// Uniform negatives come from every node, not only the ones being trained: validation

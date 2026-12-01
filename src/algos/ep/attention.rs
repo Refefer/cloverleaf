@@ -7,6 +7,7 @@ use crate::autograd::*;
 use rand::prelude::*;
 
 use crate::error::Error;
+use super::model::Dropout;
 
 /// Attention pooling's weights: multi-head self-attention over a node's feature embeddings with
 /// query, key, value and output projections shared by every feature, as the GPU trainer's
@@ -155,7 +156,11 @@ pub struct AttentionVars {
     qkv: ANode,
     out: ANode,
     heads: usize,
-    head_dims: usize
+    head_dims: usize,
+    /// Dropout on each token's embedding where it enters the mean term.
+    embedding_dropout: Dropout,
+    /// Dropout on the attention term added to the mean.
+    attention_dropout: Dropout
 }
 
 impl AttentionVars {
@@ -165,8 +170,17 @@ impl AttentionVars {
             qkv: Variable::matrix(&weights.qkv, 3 * inner, dims),
             out: Variable::matrix(&weights.out, dims, inner),
             heads: weights.heads,
-            head_dims: weights.head_dims
+            head_dims: weights.head_dims,
+            embedding_dropout: Dropout::NONE,
+            attention_dropout: Dropout::NONE
         }
+    }
+
+    /// The dropout [`attention_pool_dropout`] applies with these variables: `embedding` on each
+    /// token's embedding where it enters the mean term (the projections read the undropped
+    /// embeddings), `attention` on the attention term before it is added to the mean.
+    pub fn with_dropout(self, embedding: Dropout, attention: Dropout) -> Self {
+        AttentionVars { embedding_dropout: embedding, attention_dropout: attention, ..self }
     }
 
     /// The gradients of `qkv` then `out` after `graph`'s backward pass, in
@@ -185,6 +199,31 @@ impl AttentionVars {
 /// [`AttentionWeights::pool`] on the autograd graph: pools `tokens` (feature embeddings and
 /// their weights) into one embedding, differentiable in the tokens and the weights.
 pub fn attention_pool(tokens: &[(ANode, f32)], vars: &AttentionVars) -> ANode {
+    pool_tokens(tokens, vars, |_, _| None, |_| None)
+}
+
+/// [`attention_pool`] with `vars`' dropout: every token gets its own mask over its embedding's
+/// coordinates in the mean term, and the attention term one mask before it is added.  Without
+/// dropout this is `attention_pool`, and draws nothing from `rng`.
+pub fn attention_pool_dropout(tokens: &[(ANode, f32)], vars: &AttentionVars, rng: &mut impl Rng) -> ANode {
+    let (embedding, attention) = (vars.embedding_dropout, vars.attention_dropout);
+    let rng = std::cell::RefCell::new(rng);
+    let mask = |dropout: Dropout, len: usize| dropout.is_active().then(|| {
+        let mut mask = vec![0f32; len];
+        dropout.fill_mask(&mut mask, &mut **rng.borrow_mut());
+        mask
+    });
+    pool_tokens(tokens, vars, |count, dims| mask(embedding, count * dims), |dims| mask(attention, dims))
+}
+
+/// `token_masks(tokens, dims)` gives the row-major multipliers of the tokens in the mean term,
+/// `context_mask(dims)` those of the attention term; None leaves either as it is.
+fn pool_tokens(
+    tokens: &[(ANode, f32)],
+    vars: &AttentionVars,
+    token_masks: impl FnOnce(usize, usize) -> Option<Vec<f32>>,
+    context_mask: impl FnOnce(usize) -> Option<Vec<f32>>
+) -> ANode {
     let tokens: Vec<&(ANode, f32)> = tokens.iter().filter(|(_, w)| *w > 0f32).collect();
     let total: f32 = tokens.iter().map(|(_, w)| w).sum();
     let dims = vars.out.shape()[0];
@@ -206,7 +245,15 @@ pub fn attention_pool(tokens: &[(ANode, f32)], vars: &AttentionVars) -> ANode {
         shares.matmul(&attention.matmul(&v))
     }).collect();
     let context = ANode::hcat(&heads);
-    (shares.matmul(&x) + context.matmul(&vars.out.t())).flatten()
+    let mean = match token_masks(tokens.len(), dims) {
+        Some(masks) => shares.matmul(&(&x * &Constant::matrix(&masks, tokens.len(), dims))),
+        None => shares.matmul(&x)
+    };
+    let mut added = context.matmul(&vars.out.t());
+    if let Some(mask) = context_mask(dims) {
+        added = &added * &Constant::matrix(&mask, 1, dims);
+    }
+    (mean + added).flatten()
 }
 
 #[cfg(test)]

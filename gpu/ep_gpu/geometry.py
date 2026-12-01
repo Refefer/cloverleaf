@@ -15,31 +15,12 @@ scored:
              parameters stay Euclidean, so the usual optimisers apply unchanged (no Riemannian
              gradient rescaling or projection after updates).
 
-             How features (and, nested, neighbours) pool, `pooling`:
-               tangent   a weighted mean of the tangent vectors, mapped into the ball after: the
-                         choice hyperbolic GCNs make for aggregation.  Works with attention.
-               midpoint  each feature is mapped into the ball first, and they pool to their
-                         weighted gyromidpoint (Ungar), the ball's own weighted mean:
-                           m = 1/2 (x) sum_i w_i l_i x_i / sum_i w_i (l_i - 1),  l_i = 2 / (1 - c|x_i|^2)
-                         ((x) Möbius scalar multiplication).  It respects hyperbolic geometry: on
-                         a tree the midpoint of a node's children lies near the node, as geodesics
-                         between siblings pass by their parent.  Mean pooling only.
-               neighbour_midpoint
-                         features pool as with tangent, so a node's words just place it, but a
-                         nested reconstruction h~(v) is the gyromidpoint of its neighbours' own
-                         embeddings: the "parent" of them.  A bag of many scattered words averages
-                         towards the origin under midpoint pooling, where every long title would
-                         look generic; neighbours are real points, and their midpoint is the
-                         hierarchy EP should learn.  Needs the nested reconstruction.
+             Features pool as tangent vectors: a weighted mean, mapped into the ball after, the
+             choice hyperbolic GCNs make for aggregation.  It works with attention.
 
              max_tangent_norm clips the pooled tangent vector's norm before exp0, as hyperbolic
              metric-learning models do: points then stay well inside the ball, away from the edge
              where gradients vanish and float32 loses precision.
-
-Pooling is written as sums, so it can run as a scatter over a batch's tokens: each token
-contributes mean_terms(x) = (numerator, denominator), weighted, and mean_finish turns their sums
-into the pooled vector.  to_space then maps that into the space (exp0 for tangent pooling; the
-midpoint is already there).
 
 Hyperbolic distance grows exponentially towards the ball's edge, so a tree's levels fit in few
 dimensions, which Euclidean space needs many for.
@@ -50,22 +31,7 @@ import torch
 import torch.nn.functional as F
 
 
-class _ArithmeticMean:
-    """Pooling as the weighted arithmetic mean of the vectors themselves."""
-    pools_in_space = False          # features pool to a point of the space
-    neighbours_in_space = False     # a nested reconstruction pools neighbours' points in the space
-
-    def feature_points(self, rows):
-        return rows
-
-    def mean_terms(self, x):
-        return x, torch.ones_like(x[..., :1])
-
-    def mean_finish(self, num, den):
-        return num / den.clamp(min=1e-12)
-
-
-class Euclidean(_ArithmeticMean):
+class Euclidean:
     name = "euclidean"
 
     def to_space(self, v):
@@ -91,24 +57,16 @@ class Euclidean(_ArithmeticMean):
         return F.normalize(x, dim=-1) @ F.normalize(pool, dim=-1).T
 
 
-POINCARE_POOLING = ("tangent", "midpoint", "neighbour_midpoint")
-
-
 class Poincare:
     name = "poincare"
 
-    def __init__(self, curvature=1.0, pooling="tangent", max_tangent_norm=None, boundary=1e-5):
+    def __init__(self, curvature=1.0, max_tangent_norm=None, boundary=1e-5):
         """boundary: points are kept at least this far (relatively) inside the ball's edge,
         where float32 can no longer tell 1 - c|x|^2 from zero."""
         if not curvature > 0:
             raise ValueError(f"curvature must be > 0, got {curvature}")
-        if pooling not in POINCARE_POOLING:
-            raise ValueError(f"poincare pooling must be one of {', '.join(POINCARE_POOLING)}, got {pooling!r}")
         if max_tangent_norm is not None and not max_tangent_norm > 0:
             raise ValueError(f"max_tangent_norm must be > 0, got {max_tangent_norm}")
-        self.pooling = pooling
-        self.pools_in_space = pooling == "midpoint"
-        self.neighbours_in_space = pooling != "tangent"
         self.max_tangent_norm = max_tangent_norm
         if not 0 < boundary < 1:
             raise ValueError(f"boundary must be in (0, 1), got {boundary}")
@@ -130,43 +88,13 @@ class Poincare:
         return torch.tanh(scaled) / (self.sqrt_c * norm) * v
 
     def to_space(self, v):
-        """A pooled vector as a point of the ball: exp0 of a tangent mean; a midpoint already is."""
-        return v.float() if self.pools_in_space else self.exp0(v)
-
-    def feature_points(self, rows):
-        return self.exp0(rows) if self.pools_in_space else rows
-
-    def mean_terms(self, x):
-        if not self.pools_in_space:
-            return x, torch.ones_like(x[..., :1])
-        lam = 2 / (1 - self.c * (x * x).sum(-1, keepdim=True)).clamp(min=1e-15)
-        return lam * x, lam - 1
-
-    def mean_finish(self, num, den):
-        m = num / den.clamp(min=1e-12)
-        if not self.pools_in_space:
-            return m
-        # 1/2 (x) m: halves m's hyperbolic distance from the origin.
-        norm = torch.sqrt((m * m).sum(-1, keepdim=True) + 1e-30)
-        scaled = (self.sqrt_c * norm).clamp(max=1 - 1e-7)
-        return torch.tanh(0.5 * torch.atanh(scaled)) / (self.sqrt_c * norm) * m
+        """A pooled tangent vector as a point of the ball."""
+        return self.exp0(v)
 
     def origin_distance(self, x):
         """d(0, x) = 2 artanh(sqrt(c) |x|) / sqrt(c)."""
         norm = torch.sqrt((x * x).sum(-1) + 1e-30)
         return 2 * torch.atanh((self.sqrt_c * norm).clamp(max=1 - 1e-7)) / self.sqrt_c
-
-    def ball_mean(self, x, w):
-        """The weighted gyromidpoint of points x (B, T, d) with weights w (B, T), 0 for padding;
-        rows without points give the origin."""
-        x = x.float()
-        lam = 2 / (1 - self.c * (x * x).sum(-1, keepdim=True)).clamp(min=1e-15)
-        num = (lam * x * w[..., None]).sum(1)
-        den = ((lam - 1) * w[..., None]).sum(1)
-        m = num / den.clamp(min=1e-12)
-        norm = torch.sqrt((m * m).sum(-1, keepdim=True) + 1e-30)
-        scaled = (self.sqrt_c * norm).clamp(max=1 - 1e-7)
-        return torch.tanh(0.5 * torch.atanh(scaled)) / (self.sqrt_c * norm) * m
 
     def log0(self, x):
         """The inverse of to_space: the tangent vector at the origin that maps to x."""
@@ -206,9 +134,9 @@ EUCLIDEAN = Euclidean()
 GEOMETRIES = ("euclidean", "poincare")
 
 
-def make(name, curvature=1.0, pooling="tangent", max_tangent_norm=None):
+def make(name, curvature=1.0, max_tangent_norm=None):
     if name == "euclidean":
         return EUCLIDEAN
     if name == "poincare":
-        return Poincare(curvature, pooling, max_tangent_norm)
+        return Poincare(curvature, max_tangent_norm)
     raise ValueError(f"geometry must be one of {', '.join(GEOMETRIES)}, got {name!r}")
