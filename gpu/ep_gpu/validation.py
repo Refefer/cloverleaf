@@ -88,7 +88,7 @@ class RankingProbe:
             out = []
             for s in range(0, len(nodes), batch_size):
                 chunk = nodes[s:s + batch_size]
-                fidx, fmask = sampling.sample_features(graph, chunk, None)
+                fidx, fmask, _ = sampling.sample_features(graph, chunk, None)
                 out.append(model.embed(fidx.to(model.device), fmask.float().to(model.device)).float())
             return torch.cat(out)
 

@@ -21,36 +21,24 @@ def _mean_of_positive(terms):
                        torch.zeros_like(count, dtype=terms.dtype))
 
 
-def margin(t, h, hu, gamma, space=EUCLIDEAN):
-    """max(0, gamma + d(t, h) - d(t, hu_i)), with the space's distance."""
+def _terms(terms, valid):
+    return terms if valid is None else terms.masked_fill(~valid, 0.0)
+
+
+def margin(t, h, hu, gamma, space=EUCLIDEAN, valid=None):
+    """max(0, gamma + d(t, h) - d(t, hu_i)), with the space's distance.  valid: (B, n), False
+    for negative slots that are padding."""
     d_pos = space.distance(t, h)
     d_neg = space.distance(t[:, None, :], hu)
-    return _mean_of_positive(torch.relu(gamma + d_pos[:, None] - d_neg))
+    return _mean_of_positive(_terms(torch.relu(gamma + d_pos[:, None] - d_neg), valid))
 
 
-def margin_sq(t, h, hu, gamma, space=EUCLIDEAN, adaptive=False):
-    """max(0, m + d(t, h)^2 - d(t, hu_i)^2), the hyperbolic recommenders' margin ranking loss
-    (HGCF, HICF): squared distance is smooth where d -> 0, where d's own slope is infinite.
-    m = gamma, or with `adaptive`, HICF's geometry-aware margin gamma * sigmoid(delta),
-      delta = (d0(t)^2 + d0(h)^2 - d(t, h)^2) / (cosh d0(t) cosh d0(h)),
-    d0 the distance from the origin: pairs near the origin (popular, general nodes) get larger
-    margins, pairs out by the edge (the tail) smaller ones."""
-    d_pos = space.distance(t, h)
-    d_neg = space.distance(t[:, None, :], hu)
-    m = gamma
-    if adaptive:
-        r_t, r_h = space.origin_distance(t), space.origin_distance(h)
-        delta = (r_t ** 2 + r_h ** 2 - d_pos ** 2) / (torch.cosh(r_t) * torch.cosh(r_h))
-        m = gamma * torch.sigmoid(delta)[:, None]
-    return _mean_of_positive(torch.relu(m + d_pos[:, None] ** 2 - d_neg ** 2))
-
-
-def starspace(t, h, hu, gamma, space=EUCLIDEAN):
+def starspace(t, h, hu, gamma, space=EUCLIDEAN, valid=None):
     """max(0, gamma - (s(t, h) - s(h, hu_i))), s the space's similarity (cosine in Euclidean
     space, negative distance in the Poincaré ball)."""
     pos = space.similarity(t, h)
     neg = space.similarity(hu, h[:, None, :])
-    return _mean_of_positive(torch.relu(gamma - (pos[:, None] - neg)))
+    return _mean_of_positive(_terms(torch.relu(gamma - (pos[:, None] - neg)), valid))
 
 
 def rank(t, h, hu, tau, space=EUCLIDEAN):
@@ -67,53 +55,30 @@ def rankspace(t, h, hu, gamma, space=EUCLIDEAN):
     return starspace(t, h, hu, gamma, space) + rank(t, h, hu, gamma, space)
 
 
-def similarities(t, h, hu=None, pool=None, space=EUCLIDEAN):
-    """(s(h, t) (B,), s(h, negatives) (B, K)), the negatives given per node (hu, (B, n, d))
-    or as a pool shared by every node (pool, (P, d)), scored with one matrix multiply."""
-    pos = space.similarity(h, t)
-    if pool is not None:
-        return pos, space.pairwise_similarity(h, pool)
-    return pos, space.similarity(hu, h[:, None, :])
+def contrastive(t, h, hu, positive_margin, negative_margin, space=EUCLIDEAN):
+    """The mean of the non-zero terms among max(0, positive_margin - cos(t, h)) and each
+    max(0, cos(h, hu_i) - negative_margin).  Cosine, so Euclidean space only."""
+    if space is not EUCLIDEAN:
+        raise ValueError("the contrastive loss scores by cosine, so it needs Euclidean space")
+    pos = torch.relu(positive_margin - space.similarity(t, h))
+    neg = torch.relu(space.similarity(hu, h[:, None, :]) - negative_margin)
+    return _mean_of_positive(torch.cat([neg, pos[:, None]], dim=1))
 
 
-def infonce_from_similarities(pos, neg, temperature, exclude=None):
-    """-log p(positive) under a softmax over [pos, neg_1, ..., neg_K] / temperature; negatives
-    where `exclude` (B, K) is True don't count."""
+def infonce(pos, neg, temperature, exclude=None):
+    """-log p(positive) under a softmax over [pos, neg_1, ..., neg_K] / temperature, from the
+    space's similarities s(h, t) (B,) and s(h, negatives) (B, K); negatives where `exclude`
+    (B, K) is True don't count."""
     if exclude is not None:
         neg = neg.masked_fill(exclude, float("-inf"))
     return -torch.log_softmax(torch.cat([pos[:, None], neg], dim=1) / temperature, dim=1)[:, 0]
 
 
-def starspace_from_similarities(pos, neg, gamma, exclude=None):
-    """StarSpace's hinge, mean of the non-zero max(0, gamma - (pos - neg_i)), over negatives not
-    in `exclude`."""
-    terms = torch.relu(gamma - (pos[:, None] - neg))
-    if exclude is not None:
-        terms = terms.masked_fill(exclude, 0.0)
-    return _mean_of_positive(terms)
-
-
-def infonce(t, h, hu, temperature, space=EUCLIDEAN):
-    """-log p(positive) under a softmax over similarities divided by the temperature:
-    [s(h, t), s(h, hu_1), ..., s(h, hu_n)] / temperature.  Always on, unlike rank."""
-    return infonce_from_similarities(*similarities(t, h, hu=hu, space=space), temperature)
-
-
-def infonce_pool(t, h, pool, exclude, temperature, space=EUCLIDEAN):
-    """infonce against every node of a shared negative pool at once: one (B, P) matrix multiply
-    rather than gathering P negatives per node.  exclude: (B, P), True where the pool node is the
-    anchor itself (or must otherwise not count)."""
-    return infonce_from_similarities(*similarities(t, h, pool=pool, space=space), temperature, exclude)
-
-
-LOSSES = {"margin": margin, "margin_sq": margin_sq, "starspace": starspace, "rank": rank, "rankspace": rankspace,
-          "infonce": infonce}
-
-
 # Listwise losses over each node's PPR list (ppr.py).  Unlike the losses above there's no
 # reconstruction: h(v) is scored against its listed nodes' own embeddings, as retrieval scores
-# them, with logits s(h(v), h(u)) / temperature (s the space's similarity).  pos_w (B, k) are the list's weights, 0 for
-# padding; the negatives' logits (B, n) have MASKED where a negative must not count.
+# them, with logits s(h(v), h(u)) / temperature (s the space's similarity), the same for every
+# objective.  pos_w (B, k) are the list's weights, 0 for padding; the negatives' logits (B, n) have
+# MASKED where a negative must not count.
 
 MASKED = -1e4   # finite, so logcumsumexp's backward pass stays finite
 
@@ -130,13 +95,13 @@ def pool_logits(h, pool, temperature, space=EUCLIDEAN):
 
 def listnet(pos_logits, pos_w, neg_logits, passive=False):
     """Cross entropy between the list's weights (0 for every negative) and one softmax over the
-    positives and negatives.  passive skips positives already predicted at least as likely as
-    their weight, as cloverleaf's Python bindings do."""
+    positives and negatives.  passive skips positives already predicted more likely than their
+    weight."""
     valid = pos_w > 0
     k = pos_logits.shape[1]
     log_p = torch.log_softmax(torch.cat([pos_logits.masked_fill(~valid, MASKED), neg_logits], 1), 1)[:, :k]
     if passive:
-        valid = valid & (log_p.detach().exp() <= pos_w)
+        valid = valid & ~(log_p.detach().exp() > pos_w)
     return -torch.where(valid, pos_w * log_p, torch.zeros_like(log_p)).sum(1)
 
 
@@ -155,8 +120,8 @@ def approxndcg(pos_logits, pos_w, neg_logits):
     """ApproxNDCG (Qin, Liu and Li, 2010): 1 - DCG / IDCG over the positives and negatives,
     with the list's weights as gains (2^w - 1; 0 for every negative) and each positive's rank the
     smooth estimate 1 + sum_{j != i} sigmoid(l_j - l_i).  The logits are already divided by the
-    temperature (gamma), which sets how closely that tracks the true rank.  In [0, 1]; 0 for an
-    empty list.  As cloverleaf's PprRank "approxndcg"."""
+    temperature, which sets how closely that tracks the true rank.  In [0, 1]; 0 for an
+    empty list."""
     valid = pos_w > 0
     pos = pos_logits.masked_fill(~valid, MASKED)
     every = torch.cat([pos, neg_logits], 1)                          # (B, k + n)
@@ -176,7 +141,7 @@ def lambdarank(pos_logits, pos_w, neg_logits):
     |delta NDCG|, the change in NDCG from swapping the two at their current ranks:
     |g_i - g_j| * |1 / log2(1 + r_i) - 1 / log2(1 + r_j)| / IDCG.  Gains are 2^w - 1 (0 for every
     negative); ranks come from the current logits and carry no gradient, so the gradients are
-    LambdaRank's lambdas.  The logits are already divided by the temperature (gamma), the
+    LambdaRank's lambdas.  The logits are already divided by the temperature, the
     logistic's sharpness.  0 for an empty list."""
     valid = pos_w > 0
     pos = pos_logits.masked_fill(~valid, MASKED)
@@ -198,6 +163,3 @@ def lambdarank(pos_logits, pos_w, neg_logits):
         pairs = valid[:, :, None] & counts[:, None, :] & (delta > 0)
         weight = torch.where(pairs, delta, torch.zeros_like(delta)) / idcg.clamp(min=1e-12)[:, None, None]
     return (weight * torch.nn.functional.softplus(every[:, None, :] - pos[:, :, None])).sum((1, 2))
-
-
-LISTWISE = {"listnet": listnet, "listmle": listmle, "approxndcg": approxndcg, "lambdarank": lambdarank}

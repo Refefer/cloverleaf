@@ -3,191 +3,117 @@
     python -m ep_gpu.train --edges GRAPH --features FEATURES --out PREFIX [options]
 
 writes PREFIX.node-embeddings (every node, pooled from all its features), PREFIX.feature-embeddings
-(the feature table; with mean pooling, cloverleaf's averaged NodeEmbedder reproduces the node
-embeddings from it), PREFIX.aggregator (the pooling, for cloverleaf's FeatureAggregator.load, so
-cloverleaf's NodeEmbedder embeds new nodes as the model does, attention included) and PREFIX.pt
-(the model).
+(the feature table), PREFIX.aggregator (the pooling, for cloverleaf's FeatureAggregator.load, so
+cloverleaf's NodeEmbedder embeds new nodes as the model does) and PREFIX.settings.json (how it was
+trained).
+
+The settings are cloverleaf's EmbeddingPropagator's, under the same names and with the same
+meaning: the two trainers compute the same loss and gradients for the same nodes, and differ only
+in their random numbers and in how the feature table is stored and placed (see Config).
 """
 import argparse
+import json
 import math
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field, fields
 
 import torch
 
-from . import data, geometry, losses, ppr, sampling
+from . import data, geometry, losses, ppr, sampling, spec
+from .spec import EPLoss, LossWeighting, Optimizer
 from .validation import RankingProbe, hold_out_edges
-from .model import AttentionPool, EPModel
-from .optim import TableOptimizers, EpochGradients, SparseTableOptimizer
+from .model import EPModel
+from .optim import EpochGradients, SparseTableOptimizer
+
+DEFAULT_SEED = 20222022      # cloverleaf's
+DEFAULT_NEGATIVE_POOL = 2048
 
 
 @dataclass
 class Config:
-    dims: int = 128
+    # cloverleaf.EmbeddingPropagator's settings, with its names and defaults.
+    alpha: float = 0.9               # the feature embeddings' learning rate
+    loss: EPLoss = field(default_factory=lambda: EPLoss.margin(1.0, 1))
+    batch_size: int = 50
+    dims: int = 100
     passes: int = 100
-    batch_size: int = 1024
-    lr: float = 0.01
-    dense_lr: float = 1e-3           # the attention weights' rate; they share lr's schedule shape.
-                                     # Dense matrices need far smaller steps than sparse embeddings.
-    lr_schedule: str = "cosine"      # "cosine" (20% warmup from lr/100, then cosine to lr/100),
-                                     # "constant", "sawtooth": lr_cycles equal cycles, each a
-                                     # linear decay from lr to lr/100 (the first after the warmup),
-                                     # so the rate jumps back to lr at every restart; or "plateau":
-                                     # cosine's warmup, then lr held until the validation loss
-                                     # hasn't improved for lr_patience passes in a row, when it's
-                                     # multiplied by lr_factor; training stops once it would fall
-                                     # below lr/100
-    lr_cycles: int = 1               # sawtooth only: the number of cycles
-    lr_patience: int = 3             # plateau only: passes in a row without a lower validation
-                                     # loss than the best at the current rate, before a cut
-    lr_factor: float = 0.5           # plateau only: what a cut multiplies the rate by
+    seed: int = DEFAULT_SEED
+    max_nodes: float | int | None = None     # neighbours per reconstruction: a count, a fraction
+                                             # in (0, 1) or None for all; sampled without replacement
+    weighted_neighbor_sampling: bool = False
+    weighted_neighbor_averaging: bool = False
+    max_features: float | int | None = None  # features per node, likewise
+    loss_weighting: LossWeighting | None = None
+    valid_pct: float = 0.1           # nodes held out of the anchors; their loss is reported
+    hard_negatives: int = 0          # up to this many of the random negatives come from short
+                                     # random walks from the anchor instead
+    nearest_negatives: int | None = None   # margin, starspace: also the k nodes of a per-batch
+                                     # pool nearest h~(v), other than v, its neighbours and
+                                     # types it may not draw
+    negative_pool: int | None = None  # nearest_negatives' pool size (2048)
+    negative_types: str | None = None  # which node types each anchor type's negatives may be, as
+                                     # "query=product;product=product,query"; anchor types left
+                                     # out may draw any node
+    attention_heads: int | None = None  # None: mean pooling; else attention pooling's heads
+    dense_alpha: float = 1e-3        # the attention weights' rate, on alpha's schedule
+    noise: float = 0.0               # Gaussian noise added to the gradients, decaying over training
+    optimizer: Optimizer = field(default_factory=Optimizer.adam)
+    lr_schedule: str = "cosine"      # "cosine" (20% warmup from alpha/100, then cosine back to
+                                     # alpha/100) or "constant"
     init: str = "unit"               # "unit" or "glorot"
-    loss: str = "margin"             # margin, starspace, rank, rankspace, infonce; or listnet,
-                                     # listmle, approxndcg or lambdarank over each node's PPR list rather than
-                                     # reconstructing (gamma: their logits' temperature)
-    gamma: float = 1.0               # the loss's margin / threshold
-    negatives: int = 1
-    negative_pool: int | None = 2048  # nodes embedded once per batch that every anchor draws its
-                                      # negatives from; 0 or None draws independent ones per anchor
-    pool_negatives: bool = False     # infonce only: use the whole pool as each node's negatives
-                                     # (one matrix multiply) instead of `negatives` drawn from it
-    mask_neighbours: bool = False    # infonce only: a negative that is one of the anchor's own
-                                     # neighbours doesn't count (a false negative)
-    starspace_weight: float = 0.0    # infonce only: the loss is (1 - w) infonce + w StarSpace over
-    starspace_margin: float = 0.1    # the same negatives, with this margin
-    ppr_k: int = 10                  # listwise losses: the PPR list's length,
-    ppr_sample: int | None = None    # entries drawn from it per node each time it's used (None: all),
-    ppr_sample_by: str = "weight"    # drawn in proportion to their PPR weight, or "uniform",
-    ppr_walks: int = 1000            # walks per node estimating it,
-    ppr_steps: float = 0.5           # < 1: each walk's restart probability after each step, so walks
-                                     # average 1/p steps; a whole number >= 1: a fixed walk length
-                                     # (odd lengths on a bipartite graph always end on the other side),
-    ppr_beta: float = 0.8            # the popularity discount: scores / degree^beta,
-    ppr_compression: float = 1.0     # weights are score^compression, normalised,
-    ppr_other_type: bool = False     # only nodes of another type, e.g. a query's products,
-    ppr_passive: bool = False        # listnet: skip positives already as likely as their weight
-    max_nodes: int | None = None     # neighbours per reconstruction; None for all
-    max_features: float | int | None = None   # features per node; a fraction, a count or None for all
-    weighted_sampling: bool = False
-    weighted_averaging: bool = False
-    pooling: str = "mean"            # "mean" or "attention"
-    reconstruction: str = "auto"     # h~(v): "flat" (cloverleaf), "nested", or "auto": flat for
-                                     # mean pooling, nested for attention
-    neighbour_pooling: str = "mean"  # nested h~(v)'s second level: a weighted "mean" of the
-                                     # neighbours (same space as h(v)) or "attention"
-    heads: int = 4
-    attention_keeps_norm: bool = False  # attention changes only the pooled vector's direction, its
-                                     # length staying the features' mean's: in the Poincaré ball,
-                                     # the distance from the origin then follows the node's own
-                                     # features rather than the shared output projection
-    attention_dropout: float = 0.0   # in training, dropout on attention's added term (residual
-                                     # dropout), regularising the output projection every node shares
+    update_frequency: str = "batch"  # "batch": an update after every batch; "epoch": every batch
+                                     # of a pass computes its gradients against the same
+                                     # embeddings, they're summed, and one update applies them
+                                     # at the pass's end
+    geometry: str = "euclidean"      # "euclidean" or "poincare"
+    curvature: float | None = None   # poincare: the ball's curvature is -curvature (1)
+    max_tangent_norm: float | None = None  # poincare: clip pooled tangent vectors to this norm
     embedding_dropout: float = 0.0   # in training, dropout on each token's feature vector before
-                                     # pooling (every occurrence its own mask), for any loss
-    feature_importance: bool = False  # mean pooling: a learned scalar per feature, weighting it by
-                                     # exp(s) in every mean it's pooled into (a learned IDF); starts
-                                     # at 0, the plain mean.  Batch updates, table on the device.
-    attention_mode: str = "transform"  # "transform": mean + out(ctx), a shared linear map of the
-                                     # attended tokens; "weights": per-node feature importance
-                                     # only, the node a convex combination of its own features
-    precision: str = "bf16"          # "bf16": the forward pass under bfloat16 autocast (fastest for
-                                     # attention); "tf32": float32 matrix multiplies on tensor
-                                     # cores; "fp32": exact.  The feature table, optimiser state
-                                     # and losses stay float32.
-    optimizer: str = "adam"          # the feature table's: adam, rowwise_adam or rowwise_adagrad
-                                     # (see optim.py for the memory each needs)
+                                     # pooling (every occurrence its own mask)
+    attention_dropout: float = 0.0   # in training, dropout on attention's added term
+
+    # How this trainer stores and places things; no effect on what is computed beyond rounding.
+    precision: str = "bf16"          # "bf16": the forward pass under bfloat16 autocast; "tf32":
+                                     # float32 matrix multiplies on tensor cores; "fp32": exact.
+                                     # The feature table, optimiser state and losses stay float32.
     table_dtype: str = "float32"     # "float32" or "bfloat16" (updates stochastically rounded)
     graph_device: str = "same"       # "same" (as device) or "cpu": keep the graph in host memory
-                                     # and sample there, copying each batch's ids over
-    table_device: str = "same"       # "same" or "cpu": keep the feature table and its optimiser
-                                     # state in pinned host memory, copying each batch's rows over
-    update_frequency: str = "batch"  # "batch": an update after every batch; "epoch": every batch of
-                                     # a pass computes its gradients against the same embeddings,
-                                     # they're summed, and one update applies them at the pass's end
-                                     # (cloverleaf's update_frequency).  Only `passes` updates, so it
-                                     # needs a larger lr or more passes; keeps a float32 gradient
-                                     # table the size of the feature table.
-    epoch_after: int | None = None   # update_frequency "epoch" only: batch updates for this many
-                                     # passes first, then epoch updates.  The schedule runs over
-                                     # passes either way, so the switch doesn't jump the rate.
-    valid_pct: float = 0.0           # nodes held out of the anchors; their loss is reported, and
-                                     # how well their neighbours outrank random nodes
-    valid_positives: int = 5         # neighbours per validation node that ranking check scores,
-    valid_negatives: int = 1000      # against this many random nodes of each neighbour's type
-                                     # (0 turns the ranking check off; see validation.py)
-    keep_best_probe: bool = False    # export the pass whose ranking check had the best hr@10
-                                     # rather than the last (early stopping; needs the check)
-    valid_edges: float = 0.0         # this fraction of edges is removed from training (with their
-                                     # reverses) and the ranking check scores them instead: link
-                                     # prediction on unseen edges rather than on trained ones
-    geometry: str = "euclidean"      # the embeddings' space (geometry.py): "euclidean", compared by
-                                     # cosine, or "poincare", the Poincaré ball, compared by
-                                     # hyperbolic distance (gamma is then in distance units for
-                                     # margin and starspace, and infonce's and the listwise
-                                     # losses' logits are -distance / gamma)
-    curvature: float = 1.0           # poincare: the ball's curvature is -curvature
-    poincare_pooling: str = "tangent"  # poincare: "tangent" (a mean of tangent vectors, mapped into
-                                     # the ball), "midpoint" (features mapped into the ball, then
-                                     # their gyromidpoint; mean pooling only) or
-                                     # "neighbour_midpoint" (features as tangent; a nested h~(v) is
-                                     # the gyromidpoint of its neighbours' embeddings)
-    max_tangent_norm: float | None = None  # poincare: clip pooled tangent vectors to this norm
-                                     # before mapping them into the ball
-    hard_negatives: int = 0          # margin, margin_sq, starspace: also use the k pool nodes
-                                     # nearest h~(v) as negatives, other than v's own neighbours,
-                                     # alongside the `negatives` random ones (0 random: hard only)
-    negative_types: str | None = None  # which node types each anchor type's negatives may be, as
-                                     # "query=product;product=product,query"; anchor types left out
-                                     # may draw any type.  Needs a negative_pool.
-    adaptive_margin: bool = False    # margin_sq: HICF's geometry-aware margin, gamma * sigmoid(.)
-    seed: int = 2017
+    table_device: str = "same"       # "same" or "cpu": keep the feature table in host memory
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
-
-LR_SCHEDULES = ("cosine", "constant", "sawtooth", "plateau")
-
-
-class Plateau:
-    """The "plateau" schedule's state: a scale on the learning rate, cut by `factor` when the
-    validation loss hasn't improved for `patience` passes in a row.  Improvement is against the
-    lowest loss seen at the current rate: a cut starts a new reference at the loss it was made
-    at, so each rate is judged on its own progress, not against an earlier rate's best.
-    update() takes a pass's loss and returns whether training should stop: the scale has fallen
-    below `floor`."""
-
-    def __init__(self, patience, factor, floor=0.01):
-        self.patience, self.factor, self.floor = patience, factor, floor
-        self.scale, self.best, self.stale = 1.0, None, 0
-
-    def update(self, loss):
-        if self.best is None or loss < self.best:
-            self.best, self.stale = loss, 0
-            return False
-        self.stale += 1
-        if self.stale >= self.patience:
-            self.scale, self.best, self.stale = self.scale * self.factor, loss, 0
-        return self.scale < self.floor
+    # A ranking check reported after each pass (validation.py); this trainer only.
+    valid_positives: int = 5         # neighbours per validation node the check scores,
+    valid_negatives: int = 1000      # against this many random nodes of each neighbour's type
+                                     # (0 turns the check off)
+    keep_best_probe: bool = False    # export the pass whose check had the best hr@10
+    valid_edges: float = 0.0         # this fraction of edges is removed from training and the
+                                     # check scores them instead
 
 
-def learning_rate(cfg, step, total):
-    if cfg.lr_schedule == "constant" or total == 0:
-        return cfg.lr
-    low = cfg.lr / 100
-    if cfg.lr_schedule == "sawtooth":
-        cycle = total / cfg.lr_cycles
-        k = min(int(step // cycle), cfg.lr_cycles - 1)
-        start, warmup = k * cycle, (cycle // 5 if k == 0 else 0)
-        if step - start < warmup:
-            return low + (cfg.lr - low) * (step - start) / warmup
-        ratio = min((step - start - warmup) / max(cycle - warmup, 1), 1.0)
-        return cfg.lr - (cfg.lr - low) * ratio
-    warmup = total // 5
-    if step < warmup:
-        return low + (cfg.lr - low) * step / warmup
-    if cfg.lr_schedule == "plateau":
-        return cfg.lr                  # scaled by the Plateau state in train()
-    ratio = min((step - warmup) / max(total - warmup, 1), 1.0)
-    return low + 0.5 * (cfg.lr - low) * (1 + math.cos(math.pi * ratio))
+LR_SCHEDULES = ("cosine", "constant")
+TABLE_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+UPDATE_FREQUENCIES = ("batch", "epoch")
+MIN_NOISE = 1e-9
+
+
+def learning_rate(schedule, alpha, step, total):
+    """The rate of update number `step` (from 1) of `total`, as cloverleaf's LRScheduler."""
+    if schedule == "constant" or total == 0:
+        return alpha
+    low, warmup = alpha / 100, total // 5
+    if step > warmup:
+        decay = total - warmup
+        ratio = 1.0 if decay <= 0 else min((step - warmup) / decay, 1.0)
+        return low + 0.5 * (alpha - low) * (1 + math.cos(math.pi * ratio))
+    return low + step / warmup * (alpha - low)
+
+
+def noise_scale(noise, step, total):
+    """The gradient noise's standard deviation at update `step`: `noise`, decaying
+    exponentially to 1e-9 by the last update."""
+    if not noise > MIN_NOISE:
+        return 0.0
+    return noise * math.exp((math.log(MIN_NOISE) - math.log(noise)) / total) ** step
 
 
 def set_precision(cfg, device):
@@ -202,80 +128,73 @@ def autocast(cfg, device):
     return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=enabled)
 
 
-TABLE_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-UPDATE_FREQUENCIES = ("batch", "epoch")
-
-
 def listwise(cfg):
-    return cfg.loss in losses.LISTWISE
+    return isinstance(cfg.loss, spec.Listwise)
 
 
-def check_loss(cfg):
-    names = {**losses.LOSSES, **losses.LISTWISE}
-    if cfg.loss not in names:
-        raise ValueError(f"loss must be one of {', '.join(names)}, got {cfg.loss!r}")
-    if cfg.pool_negatives and (cfg.loss != "infonce" and not listwise(cfg) or not cfg.negative_pool):
-        raise ValueError("pool_negatives needs loss infonce or a listwise loss, and a negative_pool")
-    if listwise(cfg) and not cfg.negative_pool:
-        raise ValueError(f"{cfg.loss} draws its negatives from a negative_pool")
-    if (cfg.mask_neighbours or cfg.starspace_weight) and cfg.loss != "infonce":
-        raise ValueError("mask_neighbours and starspace_weight apply only to infonce")
-    if not 0 <= cfg.starspace_weight <= 1:
-        raise ValueError(f"starspace_weight must be in [0, 1], got {cfg.starspace_weight}")
-    if cfg.ppr_passive and cfg.loss != "listnet":
-        raise ValueError("ppr_passive applies only to listnet")
-    if not (0 < cfg.ppr_steps < 1 or (cfg.ppr_steps >= 1 and float(cfg.ppr_steps).is_integer())):
-        raise ValueError(f"ppr_steps must be in (0, 1) or a whole number >= 1, got {cfg.ppr_steps}")
-    if cfg.ppr_sample is not None and not 0 < cfg.ppr_sample <= cfg.ppr_k:
-        raise ValueError(f"ppr_sample must be in 1..ppr_k ({cfg.ppr_k}), got {cfg.ppr_sample}")
+def negative_pool(cfg):
+    return cfg.negative_pool if cfg.negative_pool is not None else DEFAULT_NEGATIVE_POOL
+
+
+def check(cfg):
+    """Raises ValueError for settings that can't train, as EmbeddingPropagation::validate does."""
+    loss = cfg.loss
+    if not isinstance(loss, EPLoss):
+        raise ValueError(f"loss must be an EPLoss, e.g. EPLoss.starspace(1.0, 6), got {loss!r}")
+    if not isinstance(cfg.optimizer, Optimizer):
+        raise ValueError(f"optimizer must be an Optimizer, e.g. Optimizer.adam(), got {cfg.optimizer!r}")
+    if cfg.loss_weighting is not None and not isinstance(cfg.loss_weighting, LossWeighting):
+        raise ValueError(f"loss_weighting must be a LossWeighting or None, got {cfg.loss_weighting!r}")
+    if not (math.isfinite(cfg.alpha) and cfg.alpha > 0):
+        raise ValueError(f"alpha must be finite and positive, got {cfg.alpha}")
+    for name in ("dense_alpha", "noise"):
+        if not (math.isfinite(getattr(cfg, name)) and getattr(cfg, name) >= 0):
+            raise ValueError(f"{name} must be finite and non-negative, got {getattr(cfg, name)}")
+    if cfg.dims < 1 or cfg.batch_size < 1:
+        raise ValueError(f"dims and batch_size must be positive, got {cfg.dims} and {cfg.batch_size}")
+    if not 0 <= cfg.valid_pct < 1:
+        raise ValueError(f"valid_pct must be in [0, 1), got {cfg.valid_pct}")
+    if cfg.lr_schedule not in LR_SCHEDULES:
+        raise ValueError(f"lr_schedule must be one of {', '.join(LR_SCHEDULES)}, got {cfg.lr_schedule!r}")
+    if cfg.update_frequency not in UPDATE_FREQUENCIES:
+        raise ValueError(f"update_frequency must be one of {', '.join(UPDATE_FREQUENCIES)}, "
+                         f"got {cfg.update_frequency!r}")
+    if cfg.table_dtype not in TABLE_DTYPES:
+        raise ValueError(f"table_dtype must be float32 or bfloat16, got {cfg.table_dtype!r}")
+    sampling.check_sample("max_nodes", cfg.max_nodes)
+    sampling.check_sample("max_features", cfg.max_features)
     if cfg.geometry not in geometry.GEOMETRIES:
         raise ValueError(f"geometry must be one of {', '.join(geometry.GEOMETRIES)}, got {cfg.geometry!r}")
-    if cfg.geometry != "euclidean" and cfg.loss in ("rank", "rankspace"):
-        raise ValueError(f"{cfg.loss} scores by dot product, so it needs geometry 'euclidean'")
-    if not cfg.curvature > 0:
-        raise ValueError(f"curvature must be > 0, got {cfg.curvature}")
-    if cfg.poincare_pooling not in geometry.POINCARE_POOLING:
-        raise ValueError(f"poincare_pooling must be one of {', '.join(geometry.POINCARE_POOLING)}, got {cfg.poincare_pooling!r}")
-    if cfg.poincare_pooling != "tangent" and cfg.geometry != "poincare":
-        raise ValueError("poincare_pooling applies only to geometry 'poincare'")
-    if cfg.poincare_pooling == "midpoint" and "attention" in (cfg.pooling, cfg.neighbour_pooling):
-        raise ValueError(f"poincare_pooling {cfg.poincare_pooling!r} needs pooling and neighbour_pooling 'mean'")
-    if cfg.poincare_pooling == "neighbour_midpoint" and cfg.neighbour_pooling != "mean":
-        raise ValueError("poincare_pooling 'neighbour_midpoint' needs neighbour_pooling 'mean'")
-    if cfg.poincare_pooling == "neighbour_midpoint" and not nested_reconstruction(cfg):
-        raise ValueError("poincare_pooling 'neighbour_midpoint' needs the nested reconstruction "
-                         "(reconstruction 'nested', or attention pooling)")
-    if cfg.max_tangent_norm is not None and (cfg.geometry != "poincare" or not cfg.max_tangent_norm > 0):
-        raise ValueError("max_tangent_norm needs geometry 'poincare' and a value > 0")
-    if cfg.hard_negatives < 0 or (cfg.hard_negatives and (
-            cfg.loss not in ("margin", "margin_sq", "starspace") or not cfg.negative_pool
-            or cfg.hard_negatives > cfg.negative_pool)):
-        raise ValueError("hard_negatives needs loss margin, margin_sq or starspace, and a "
-                         "negative_pool at least that large")
-    if cfg.negatives < 0 or (cfg.negatives + cfg.hard_negatives < 1 and not cfg.pool_negatives
-                             and not listwise(cfg)):
-        raise ValueError("needs at least one negative: negatives, hard_negatives or pool_negatives")
+    if cfg.geometry == "euclidean" and (cfg.curvature is not None or cfg.max_tangent_norm is not None):
+        raise ValueError("curvature and max_tangent_norm apply only to geometry 'poincare'")
+    if cfg.geometry != "euclidean" and isinstance(loss, (spec.Rank, spec.RankSpace, spec.Contrastive)):
+        raise ValueError(f"{spec.text(loss)} scores by dot product or cosine, so it needs geometry 'euclidean'")
+    if cfg.hard_negatives < 0:
+        raise ValueError(f"hard_negatives must be >= 0, got {cfg.hard_negatives}")
+    if cfg.hard_negatives and cfg.nearest_negatives is not None:
+        raise ValueError("hard_negatives (random walks) and nearest_negatives can't be combined")
+    if cfg.nearest_negatives is None:
+        if cfg.negative_pool is not None:
+            raise ValueError("negative_pool applies only with nearest_negatives")
+    else:
+        if not 1 <= cfg.nearest_negatives <= negative_pool(cfg):
+            raise ValueError(f"nearest hard negatives need 1 <= k <= pool, got k {cfg.nearest_negatives} "
+                             f"and pool {negative_pool(cfg)}")
+        if not isinstance(loss, (spec.Margin, spec.StarSpace)):
+            raise ValueError(f"nearest hard negatives need the margin or StarSpace loss, not {spec.text(loss)}")
     if cfg.negative_types is not None:
         sampling.parse_negative_types(cfg.negative_types)
-        if not cfg.negative_pool:
-            raise ValueError("negative_types needs a negative_pool")
-    if (cfg.attention_keeps_norm or cfg.attention_dropout) and "attention" not in (cfg.pooling, cfg.neighbour_pooling):
-        raise ValueError("attention_keeps_norm and attention_dropout need attention pooling")
-    if cfg.feature_importance and (cfg.pooling != "mean" or cfg.neighbour_pooling != "mean"
-                                   or cfg.poincare_pooling == "midpoint" or cfg.update_frequency != "batch"
-                                   or cfg.table_device != "same"):
-        raise ValueError("feature_importance needs mean pooling, mean neighbour pooling, no midpoint "
-                         "pooling, batch updates and table_device 'same'")
-    if cfg.attention_mode != "transform" and "attention" not in (cfg.pooling, cfg.neighbour_pooling):
-        raise ValueError("attention_mode needs attention pooling")
-    if cfg.attention_mode == "weights" and (cfg.attention_keeps_norm or cfg.attention_dropout):
-        raise ValueError("attention_keeps_norm and attention_dropout apply to attention_mode 'transform' only")
-    if not 0 <= cfg.attention_dropout < 1:
-        raise ValueError(f"attention_dropout must be in [0, 1), got {cfg.attention_dropout}")
-    if cfg.adaptive_margin and cfg.loss != "margin_sq":
-        raise ValueError("adaptive_margin applies only to margin_sq")
-    if cfg.ppr_sample_by not in ppr.SAMPLE_BY:
-        raise ValueError(f"ppr_sample_by must be one of {', '.join(ppr.SAMPLE_BY)}, got {cfg.ppr_sample_by!r}")
+        if cfg.hard_negatives:
+            raise ValueError("random-walk hard negatives ignore node types; use nearest_negatives with negative_types")
+    if listwise(cfg) and cfg.hard_negatives:
+        raise ValueError("the listwise losses don't use hard negatives")
+    for name in ("embedding_dropout", "attention_dropout"):
+        if not 0 <= getattr(cfg, name) < 1:
+            raise ValueError(f"{name} must be in [0, 1), got {getattr(cfg, name)}")
+    if cfg.attention_dropout and cfg.attention_heads is None:
+        raise ValueError("attention_dropout needs attention pooling (attention_heads)")
+    if not 0 <= cfg.valid_edges < 1:
+        raise ValueError(f"valid_edges must be in [0, 1), got {cfg.valid_edges}")
 
 
 def placement(cfg, setting):
@@ -286,16 +205,15 @@ def placement(cfg, setting):
     return torch.device(cfg.device if value == "same" else "cpu")
 
 
+def make_space(cfg):
+    return geometry.make(cfg.geometry, 1.0 if cfg.curvature is None else cfg.curvature, cfg.max_tangent_norm)
+
+
 def build(cfg, num_features, device, generator=None, zero_init=None):
     """The model, the feature table's optimiser and, with attention, an Adam for its weights.
     zero_init: feature ids whose rows start at zero (Graph.zero_init)."""
-    if cfg.table_dtype not in TABLE_DTYPES:
-        raise ValueError(f"table_dtype must be float32 or bfloat16, got {cfg.table_dtype!r}")
-    model = EPModel(num_features, cfg.dims, cfg.pooling, cfg.heads, cfg.init, cfg.seed,
-                    TABLE_DTYPES[cfg.table_dtype], cfg.neighbour_pooling,
-                    geometry.make(cfg.geometry, cfg.curvature, cfg.poincare_pooling,
-                                  cfg.max_tangent_norm), cfg.attention_keeps_norm,
-                    cfg.attention_dropout, cfg.attention_mode, cfg.feature_importance,
+    model = EPModel(num_features, cfg.dims, cfg.attention_heads, cfg.init, cfg.seed,
+                    TABLE_DTYPES[cfg.table_dtype], make_space(cfg), cfg.attention_dropout,
                     cfg.embedding_dropout).to(device)
     if zero_init is not None:
         with torch.no_grad():
@@ -308,52 +226,79 @@ def build(cfg, num_features, device, generator=None, zero_init=None):
             # Pinned, so each batch's rows copy to the GPU asynchronously.
             model.features.weight.data = model.features.weight.data.pin_memory()
         generator = torch.Generator(device=table_device).manual_seed(cfg.seed + 2)
-    table_opt = SparseTableOptimizer(model.features.weight, cfg.optimizer, cfg.lr, generator=generator)
-    if model.importance is not None:
-        table_opt = TableOptimizers(table_opt, SparseTableOptimizer(model.importance.weight, cfg.optimizer,
-                                                                    cfg.lr, generator=generator))
+    table_opt = SparseTableOptimizer(model.features.weight, cfg.optimizer, cfg.alpha, generator=generator)
     dense = model.dense_parameters()
-    dense_opt = torch.optim.Adam(dense, lr=cfg.dense_lr) if dense else None
+    dense_opt = torch.optim.Adam(dense, lr=cfg.dense_alpha) if dense else None
     return model, table_opt, dense_opt
 
 
-def nested_reconstruction(cfg):
-    if cfg.reconstruction not in ("auto", "flat", "nested"):
-        raise ValueError(f"reconstruction must be auto, flat or nested, got {cfg.reconstruction!r}")
-    return cfg.reconstruction == "nested" or (cfg.reconstruction == "auto" and cfg.pooling == "attention")
+@dataclass
+class Context:
+    """What a batch's loss needs besides the model and graph, built once per run."""
+    lists: object = None            # the PPR lists, for a listwise loss
+    keys: torch.Tensor = None       # sampling.edge_keys(graph), where neighbours must be told apart
+    negative_types: object = None   # a sampling.NegativeTypes
+    degrees: torch.Tensor = None    # each node's degree, for loss_weighting
+
+    @classmethod
+    def build(cls, graph, cfg, lists=None):
+        loss = cfg.loss
+        needs_keys = (cfg.hard_negatives or cfg.nearest_negatives is not None
+                      or getattr(loss, "mask_neighbours", False))
+        types = None
+        if cfg.negative_types is not None:
+            types = sampling.NegativeTypes(graph.node_types, sampling.parse_negative_types(cfg.negative_types),
+                                           graph.adj_ptr.device)
+        return cls(lists, sampling.edge_keys(graph) if needs_keys else None, types,
+                   graph.degrees() if cfg.loss_weighting is not None else None)
 
 
-def listwise_loss(model, graph, lists, nodes, cfg, generator, negative_types=None):
-    """Mean listwise loss over `nodes` whose PPR list isn't empty.  negative_types: a
-    sampling.NegativeTypes; the pool is then drawn by type, and negatives of a type the anchor
-    may not use don't count."""
-    pos, pos_w = lists.nodes[nodes], lists.weights[nodes]
-    if cfg.ppr_sample is not None and cfg.ppr_sample < cfg.ppr_k:
-        pos, pos_w = ppr.subsample(pos, pos_w, cfg.ppr_sample, cfg.ppr_sample_by, generator)
-    fidx, fmask = sampling.sample_features(graph, nodes, cfg.max_features, generator)
-    pidx, pmask = sampling.sample_features(graph, pos.reshape(-1), cfg.max_features, generator)
-    pmask &= (pos_w.reshape(-1) > 0)[:, None]
-    if negative_types is not None:
-        pool = negative_types.pool(cfg.negative_pool, generator)
-        allowed = negative_types.allowed_mask(nodes, pool)
-    else:
-        pool = torch.randint(0, graph.num_nodes, (cfg.negative_pool,), device=nodes.device,
-                             generator=generator)
-        allowed = None
-    nidx, nmask = sampling.sample_features(graph, pool, cfg.max_features, generator)
+def _embed_nodes(model, graph, node_ids, cfg, generator, dropout=None):
+    """Embeds a (B, K) set of nodes, each from its own (sampled) features: (B, K, d), in the
+    model's space."""
+    fidx, fmask, _ = sampling.sample_features(graph, node_ids.reshape(-1), cfg.max_features, generator)
+    device = model.device
+    with autocast(cfg, device):
+        pooled, = model.embed_groups([(fidx.to(device, non_blocking=True),
+                                       fmask.float().to(device, non_blocking=True))], dropout)
+    return model.space.to_space(pooled.float()).view(*node_ids.shape, -1)
+
+
+def _pool_exclusions(graph, ctx, nodes, pool, mask_neighbours):
+    """(B, P): True where a pool node may not be the anchor's negative: the anchor itself, a
+    type it may not draw and, with mask_neighbours, its own neighbours."""
+    pool_ids = pool[None, :].expand(len(nodes), -1)
+    out = pool_ids == nodes[:, None]
+    if ctx.negative_types is not None:
+        out = out | ~ctx.negative_types.allowed_mask(nodes, pool)
+    if mask_neighbours:
+        out = out | sampling.are_neighbours(ctx.keys, graph.num_nodes, nodes, pool_ids)
+    return out
+
+
+def listwise_loss(model, graph, nodes, cfg, generator, ctx):
+    """Each node's listwise loss, 0 for a node whose PPR list is empty, and which nodes have a
+    list."""
+    loss = cfg.loss
+    pos, pos_w = ctx.lists.nodes[nodes], ctx.lists.weights[nodes]
+    if loss.sample is not None and loss.sample.m < pos.shape[1]:
+        pos, pos_w = ppr.subsample(pos, pos_w, loss.sample.m, isinstance(loss.sample, spec.WeightedListSample),
+                                   generator)
     valid = pos_w > 0
-    if cfg.pool_negatives:
-        # Every pool node but the anchor, its own positives and types it may not use.
-        clash = (pool[None, :] == nodes[:, None]) | (
-            (pool[None, None, :] == pos[:, :, None]) & valid[:, :, None]).any(1)
-        if allowed is not None:
-            clash = clash | ~allowed
+    fidx, fmask, _ = sampling.sample_features(graph, nodes, cfg.max_features, generator)
+    pidx, pmask, _ = sampling.sample_features(graph, pos.reshape(-1), cfg.max_features, generator)
+    pmask &= valid.reshape(-1, 1)
+    pooled = isinstance(loss.negatives, spec.PoolNegatives)
+    if pooled:
+        neg_nodes = sampling.draw_pool(graph, loss.negatives.size, nodes.device, ctx.negative_types, generator)
+        # Every pool node but the anchor, its own positives and types it may not draw.
+        clash = _pool_exclusions(graph, ctx, nodes, neg_nodes, False) | (
+            (neg_nodes[None, None, :] == pos[:, :, None]) & valid[:, :, None]).any(1)
     else:
-        if allowed is not None:
-            pick = sampling.pick_allowed(allowed & (pool[None, :] != nodes[:, None]), cfg.negatives, generator)
-        else:
-            pick = sampling.pick_from_pool(pool, nodes, cfg.negatives, generator)
-        clash = ((pool[pick][:, :, None] == pos[:, None, :]) & valid[:, None, :]).any(2)
+        picked = sampling.random_negatives(graph, nodes, loss.negatives.n, ctx.negative_types, generator)
+        clash = (picked == nodes[:, None]) | ((picked[:, :, None] == pos[:, None, :]) & valid[:, None, :]).any(2)
+        neg_nodes = picked.reshape(-1)
+    nidx, nmask, _ = sampling.sample_features(graph, neg_nodes, cfg.max_features, generator)
     device = model.device
     move = lambda x: x.to(device, non_blocking=True)
     fidx, fmask, pidx, pmask, nidx, nmask, pos_w, clash = map(
@@ -363,147 +308,142 @@ def listwise_loss(model, graph, lists, nodes, cfg, generator, negative_types=Non
                                          (nidx, nmask.float())])
     space = model.space
     h, hp, neg = (space.to_space(x.float()) for x in (h, hp, neg))
-    pos_logits = losses.logits(h, hp.view(len(nodes), pos_w.shape[1], -1), cfg.gamma, space)
-    if cfg.pool_negatives:
-        neg_logits = losses.pool_logits(h, neg, cfg.gamma, space)
+    pos_logits = losses.logits(h, hp.view(len(nodes), pos_w.shape[1], -1), loss.temperature, space)
+    if pooled:
+        neg_logits = losses.pool_logits(h, neg, loss.temperature, space)
     else:
-        neg_logits = losses.logits(h, neg[move(pick)], cfg.gamma, space)
+        neg_logits = losses.logits(h, neg.view(len(nodes), loss.negatives.n, -1), loss.temperature, space)
     neg_logits = neg_logits.masked_fill(clash, losses.MASKED)
-    if cfg.loss == "listnet":
-        per_node = losses.listnet(pos_logits, pos_w, neg_logits, cfg.ppr_passive)
+    objective = loss.objective
+    if isinstance(objective, spec.ListNet):
+        per_node = losses.listnet(pos_logits, pos_w, neg_logits, objective.passive)
+    elif isinstance(objective, spec.ListMLE):
+        per_node = losses.listmle(pos_logits, pos_w, neg_logits)
+    elif isinstance(objective, spec.ApproxNdcg):
+        per_node = losses.approxndcg(pos_logits, pos_w, neg_logits)
     else:
-        per_node = losses.LISTWISE[cfg.loss](pos_logits, pos_w, neg_logits)
-    has_list = pos_w.sum(1) > 0
-    return (per_node * has_list).sum() / has_list.sum().clamp(min=1)
+        per_node = losses.lambdarank(pos_logits, pos_w, neg_logits)
+    return per_node, pos_w.sum(1) > 0
 
 
 def build_lists(edges_path, graph, cfg, directed=False, log=print):
-    """The PPR lists a listwise loss trains on, built by cloverleaf from the graph's edge file."""
+    """The PPR lists a listwise loss trains on, built by cloverleaf from the graph's edge file,
+    with the trainer's seed + 1 as cloverleaf's own trainer uses."""
     start = time.time()
-    lists = ppr.ppr_lists(edges_path, graph, cfg.ppr_k, cfg.ppr_walks, cfg.ppr_steps, cfg.ppr_beta,
-                          cfg.ppr_compression, cfg.ppr_other_type, directed, cfg.seed)
+    o = cfg.loss.lists
+    lists = ppr.ppr_lists(edges_path, graph, o.k, o.walks, o.steps, o.beta, o.compression, o.other_type_only,
+                          directed, cfg.seed + 1)
     empty = int((lists.weights.sum(1) == 0).sum())
     log(f"ppr lists in {time.time() - start:.1f}s; {empty} of {graph.num_nodes} nodes reach nothing")
     return lists
 
 
-def batch_loss(model, graph, nodes, cfg, generator, lists=None, keys=None, negative_types=None):
-    """Mean loss over `nodes` that have neighbours (or, for a listwise loss, a PPR list).  Sampling
-    runs where the graph is (nodes and generator are on its device); the embedding and loss run
-    on model.device.  keys: sampling.edge_keys(graph), for mask_neighbours and hard_negatives;
-    negative_types: a sampling.NegativeTypes restricting each anchor's negatives by node type."""
-    if listwise(cfg):
-        return listwise_loss(model, graph, lists, nodes, cfg, generator, negative_types)
-    fidx, fmask = sampling.sample_features(graph, nodes, cfg.max_features, generator)
-    nested = nested_reconstruction(cfg)
-    neighbours = (sampling.neighbour_features if nested else sampling.neighbourhood_tokens)(
-        graph, nodes, cfg.max_nodes, cfg.max_features, cfg.weighted_sampling,
-        cfg.weighted_averaging, generator)
+def reconstruction_loss(model, graph, nodes, cfg, generator, ctx):
+    """Each node's loss against its reconstruction h~(v), and which nodes have one (a node
+    without neighbours doesn't, and trains nothing)."""
+    loss, space, device = cfg.loss, model.space, model.device
+    move = lambda x: x.to(device, non_blocking=True)
+    fidx, fmask, _ = sampling.sample_features(graph, nodes, cfg.max_features, generator)
+    # h~(v): the neighbours' features, or for the PPR loss those of nodes reached by random walks.
+    if isinstance(loss, spec.Ppr):
+        around, amask = sampling.walk_positives(graph, nodes, loss.negatives, loss.restart_p, generator)
+        around_w = amask.float()
+    else:
+        around, around_w = sampling.neighbour_weights(graph, nodes, cfg.max_nodes, cfg.weighted_neighbor_sampling,
+                                                      cfg.weighted_neighbor_averaging, generator)
+    tidx, tmask, _, scale = sampling.node_set_features(graph, around, around_w, cfg.max_features, generator)
+    nested = model.attention
     if nested:
-        tidx, tmask, nw = neighbours
         tw = tmask.float()
     else:
-        tidx, tw = neighbours
-    allowed = None
-    if cfg.negative_pool:
-        if negative_types is not None:
-            pool = negative_types.pool(cfg.negative_pool, generator)
-            allowed = negative_types.allowed_mask(nodes, pool)
-            pick = sampling.pick_allowed(allowed & (pool[None, :] != nodes[:, None]), cfg.negatives, generator)
-        else:
-            pool = torch.randint(0, graph.num_nodes, (cfg.negative_pool,), device=nodes.device,
-                                 generator=generator)
-            pick = sampling.pick_from_pool(pool, nodes, cfg.negatives, generator)
-        neg_nodes = pool
-    else:
-        neg_nodes = sampling.sample_negatives(graph.num_nodes, nodes, cfg.negatives, generator).reshape(-1)
-    nidx, nmask = sampling.sample_features(graph, neg_nodes, cfg.max_features, generator)
-    device = model.device
-    move = lambda x: x.to(device, non_blocking=True)
-    fidx, fmask, tidx, tw, nidx, nmask = map(move, (fidx, fmask, tidx, tw, nidx, nmask))
-    if nested:
-        nw = move(nw)
-    if cfg.negative_pool:
-        pick = move(pick)
+        tidx, tw = sampling.flatten_tokens(tidx, tmask, around_w, scale)
+    has_positive = move(around_w.sum(dim=1) > 0)
     with autocast(cfg, device):
-        h, t, neg = model.embed_groups([(fidx, fmask.float()), (tidx, tw), (nidx, nmask.float())])
+        h, t = model.embed_groups([(move(fidx), move(fmask.float())), (move(tidx), move(tw))])
         if nested:
-            t = model.reconstruct(t.view(len(nodes), nw.shape[1], -1), nw)
-            tw = nw
+            t = model.reconstruct(t.view(len(nodes), around_w.shape[1], -1), move(around_w))
     # Losses in float32: they normalise and take logs.  Pooled vectors become embeddings in the
     # model's space only now (a nested reconstruction already is one).
-    space = model.space
-    h, neg = (space.to_space(x.float()) for x in (h, neg))
+    h = space.to_space(h.float())
     t = t.float() if nested else space.to_space(t.float())
-    if cfg.loss == "infonce" and (cfg.pool_negatives or cfg.mask_neighbours or cfg.starspace_weight):
-        # Against the whole pool, or `negatives` picked from it, leaving out the anchor itself
-        # and, with mask_neighbours, its own neighbours.
-        if cfg.pool_negatives:
-            neg_ids = pool[None, :].expand(len(nodes), -1)
-            pos, neg_sim = losses.similarities(t, h, pool=neg, space=space)
-        else:
-            neg_ids = pool[pick.to(pool.device)] if cfg.negative_pool else neg_nodes.view(len(nodes), -1)
-            hu = neg[pick] if cfg.negative_pool else neg.view(len(nodes), cfg.negatives, -1)
-            pos, neg_sim = losses.similarities(t, h, hu=hu, space=space)
-        exclude = neg_ids == nodes[:, None]
-        if allowed is not None:
-            exclude = exclude | ~(allowed if cfg.pool_negatives else allowed.gather(1, pick.to(allowed.device)))
-        if cfg.mask_neighbours:
-            exclude = exclude | sampling.are_neighbours(keys, graph.num_nodes, nodes, neg_ids)
-        exclude = move(exclude)
-        per_node = losses.infonce_from_similarities(pos, neg_sim, cfg.gamma, exclude)
-        if cfg.starspace_weight:
-            w = cfg.starspace_weight
-            per_node = (1 - w) * per_node + w * losses.starspace_from_similarities(pos, neg_sim, cfg.starspace_margin, exclude)
+
+    if isinstance(loss, spec.InfoNCE) and isinstance(loss.negatives, spec.PoolNegatives):
+        pool = sampling.draw_pool(graph, loss.negatives.size, nodes.device, ctx.negative_types, generator)
+        exclude = move(_pool_exclusions(graph, ctx, nodes, pool, loss.mask_neighbours))
+        hu = _embed_nodes(model, graph, pool[None, :], cfg, generator)[0]
+        per_node = losses.infonce(space.similarity(h, t), space.pairwise_similarity(h, hu), loss.temperature, exclude)
+        return per_node, has_positive
+
+    count = loss.negatives.n if isinstance(loss, spec.InfoNCE) else loss.negatives
+    if cfg.hard_negatives:
+        neg = sampling.walk_negatives(graph, ctx.keys, nodes, count, cfg.hard_negatives, generator)
     else:
-        if cfg.hard_negatives:
-            # The pool nodes nearest the reconstruction, leaving out the anchor itself and its own
-            # neighbours: the nearest nodes are often real neighbours, and pushing those away
-            # would fight the positive term (false negatives).
-            with torch.no_grad():
-                d = space.pairwise_distance(t, neg)
-                pool_ids = pool[None, :].expand(len(nodes), -1)
-                own = (pool_ids == nodes[:, None]) | sampling.are_neighbours(keys, graph.num_nodes, nodes, pool_ids)
-                if allowed is not None:
-                    own = own | ~allowed
-                d = d.masked_fill(move(own), float("inf"))
-                hard = d.topk(cfg.hard_negatives, dim=1, largest=False).indices
-            # Mixed: the random negatives and the hard ones together.
-            hu = torch.cat([neg[pick], neg[hard]], dim=1)
-        else:
-            hu = neg[pick] if cfg.negative_pool else neg.view(len(nodes), cfg.negatives, -1)
-        if cfg.loss == "margin_sq":
-            per_node = losses.margin_sq(t, h, hu, cfg.gamma, space, cfg.adaptive_margin)
-        else:
-            per_node = losses.LOSSES[cfg.loss](t, h, hu, cfg.gamma, space)
-    has_neighbours = tw.sum(dim=1) > 0
-    return (per_node * has_neighbours).sum() / has_neighbours.sum().clamp(min=1)
+        neg = sampling.random_negatives(graph, nodes, count, ctx.negative_types, generator)
+    valid = None
+    if cfg.nearest_negatives is not None:
+        # The pool nodes nearest the reconstruction, leaving out the anchor itself, its own
+        # neighbours (the nearest nodes are often real neighbours, and pushing those away would
+        # fight the positive term) and types it may not draw.  The pool is embedded without
+        # dropout to choose them; the chosen ones are embedded again for the loss.
+        pool = sampling.draw_pool(graph, negative_pool(cfg), nodes.device, ctx.negative_types, generator)
+        with torch.no_grad():
+            d = space.pairwise_distance(t, _embed_nodes(model, graph, pool[None, :], cfg, generator, False)[0])
+            out = move(_pool_exclusions(graph, ctx, nodes, pool, True)) | ~torch.isfinite(d)
+            d = d.masked_fill(out, float("inf"))
+            nearest = d.topk(cfg.nearest_negatives, dim=1, largest=False)
+        hard = pool[nearest.indices.to(pool.device)]
+        valid = torch.cat([torch.ones(neg.shape, dtype=torch.bool, device=device), torch.isfinite(nearest.values)], 1)
+        neg = torch.cat([neg, hard.to(neg.dtype)], dim=1)
+    hu = _embed_nodes(model, graph, neg, cfg, generator)
+    if isinstance(loss, spec.InfoNCE):
+        exclude = neg == nodes[:, None]
+        if loss.mask_neighbours:
+            exclude = exclude | sampling.are_neighbours(ctx.keys, graph.num_nodes, nodes, neg)
+        per_node = losses.infonce(space.similarity(h, t), space.similarity(hu, h[:, None, :]), loss.temperature,
+                                  move(exclude))
+    elif isinstance(loss, (spec.Margin, spec.Ppr)):
+        per_node = losses.margin(t, h, hu, loss.gamma, space, valid)
+    elif isinstance(loss, spec.StarSpace):
+        per_node = losses.starspace(t, h, hu, loss.gamma, space, valid)
+    elif isinstance(loss, spec.Rank):
+        per_node = losses.rank(t, h, hu, loss.tau, space)
+    elif isinstance(loss, spec.RankSpace):
+        per_node = losses.rankspace(t, h, hu, loss.tau, space)
+    elif isinstance(loss, spec.Contrastive):
+        per_node = losses.contrastive(t, h, hu, loss.positive_margin, loss.negative_margin, space)
+    else:
+        raise ValueError(f"unknown loss {loss!r}")
+    return per_node, has_positive
+
+
+def node_losses(model, graph, nodes, cfg, generator, ctx):
+    """Each node's loss, (len(nodes),): 0 for a node that can't train (no neighbours, or for a
+    listwise loss no PPR list).  Sampling runs where the graph is (nodes and generator are on its
+    device); the embedding and loss run on model.device."""
+    per_node, counts = (listwise_loss if listwise(cfg) else reconstruction_loss)(
+        model, graph, nodes, cfg, generator, ctx)
+    return torch.where(counts, per_node, torch.zeros_like(per_node))
+
+
+def weigh(per_node, nodes, cfg, ctx):
+    """loss_weighting: each node's loss divided by a function of its degree."""
+    w = cfg.loss_weighting
+    if w is None:
+        return per_node
+    degree = ctx.degrees[nodes].float().to(per_node.device)
+    by = torch.log1p(degree) if isinstance(w, spec.DegreeLog) else degree.pow(w.weight)
+    return torch.where(by > 0, per_node / by.clamp(min=1e-30), torch.zeros_like(per_node))
 
 
 def train(graph, cfg, log=print, lists=None):
     """lists: the PPR lists (build_lists) a listwise loss needs."""
     device = torch.device(cfg.device)
-    check_loss(cfg)
+    check(cfg)
     if listwise(cfg) and lists is None:
-        raise ValueError(f"{cfg.loss} needs PPR lists; see build_lists")
-    if cfg.update_frequency not in UPDATE_FREQUENCIES:
-        raise ValueError(f"update_frequency must be one of {', '.join(UPDATE_FREQUENCIES)}, "
-                         f"got {cfg.update_frequency!r}")
-    if cfg.lr_schedule not in LR_SCHEDULES:
-        raise ValueError(f"lr_schedule must be one of {', '.join(LR_SCHEDULES)}, got {cfg.lr_schedule!r}")
-    if cfg.lr_cycles < 1 or (cfg.lr_cycles > 1 and cfg.lr_schedule != "sawtooth"):
-        raise ValueError(f"lr_cycles must be >= 1, and above 1 only with lr_schedule 'sawtooth', got {cfg.lr_cycles}")
-    if cfg.lr_schedule == "plateau":
-        if cfg.lr_patience < 1 or not 0 < cfg.lr_factor < 1:
-            raise ValueError(f"plateau needs lr_patience >= 1 and lr_factor in (0, 1), got "
-                             f"{cfg.lr_patience} and {cfg.lr_factor}")
-    if cfg.epoch_after is not None and (cfg.update_frequency != "epoch" or cfg.epoch_after < 1):
-        raise ValueError(f"epoch_after needs update_frequency 'epoch' and a value >= 1, got {cfg.epoch_after!r}")
+        raise ValueError(f"{spec.text(cfg.loss)} needs PPR lists; see build_lists")
     set_precision(cfg, device)
     graph_device = placement(cfg, "graph_device")
     g = graph.to(graph_device)
-    if not 0 <= cfg.valid_edges < 1:
-        raise ValueError(f"valid_edges must be in [0, 1), got {cfg.valid_edges}")
     held_out = None
     if cfg.valid_edges > 0:
         edge_gen = torch.Generator(device=graph_device).manual_seed(cfg.seed + 4)
@@ -513,47 +453,40 @@ def train(graph, cfg, log=print, lists=None):
     model, table_opt, dense_opt = build(cfg, g.num_features, device,
                                         torch.Generator(device=device).manual_seed(cfg.seed + 2),
                                         graph.zero_init)
-
-    if lists is not None:
-        lists = lists.to(graph_device)
+    ctx = Context.build(g, cfg, lists.to(graph_device) if lists is not None else None)
     order = torch.randperm(g.num_nodes, device=graph_device, generator=gen)
     n_valid = int(g.num_nodes * cfg.valid_pct)
     valid, anchors = order[:n_valid], order[n_valid:]
-    keys = sampling.edge_keys(g) if cfg.mask_neighbours or cfg.hard_negatives else None
-    negative_types = (sampling.NegativeTypes(g.node_types, sampling.parse_negative_types(cfg.negative_types),
-                                             graph_device) if cfg.negative_types is not None else None)
     probe = None
     if cfg.valid_negatives > 0:
         if held_out is not None:
             probe = RankingProbe(g, *held_out, cfg.valid_negatives, cfg.seed + 3)
         elif len(valid) and cfg.valid_positives > 0:
             probe = RankingProbe.from_nodes(g, valid, cfg.valid_positives, cfg.valid_negatives, cfg.seed + 3)
+    if cfg.keep_best_probe and probe is None:
+        raise ValueError("keep_best_probe needs the ranking check: valid_edges or valid_pct, and valid_negatives")
     steps_per_pass = math.ceil(len(anchors) / cfg.batch_size)
     # Epoch updates: the table's gradients are summed here; the attention weights' accumulate in
-    # their .grad, which is cleared only once a pass.  They start after `epoch_after` passes of
-    # batch updates, or from the first pass.
-    epoch = EpochGradients(model.features.weight) if cfg.update_frequency == "epoch" else None
-    epoch_from = (cfg.epoch_after or 0) if epoch else cfg.passes
-    # The schedule's position is in batches, so it advances at the same rate per pass whichever
-    # kind of update a pass makes; an epoch update uses the rate at the start of its pass.
-    total = steps_per_pass * cfg.passes
+    # their .grad, which is cleared only once a pass.
+    per_pass = cfg.update_frequency == "epoch"
+    epoch = EpochGradients(model.features.weight) if per_pass else None
+    # Updates are numbered from 1, a batch update each or one per pass; the schedule, the bias
+    # corrections and the noise all follow that count.
+    total = (1 if per_pass else steps_per_pass) * cfg.passes
+    update = 1
 
-    def set_lr(lr):
+    def set_lr(step):
+        lr = learning_rate(cfg.lr_schedule, cfg.alpha, step, total)
         table_opt.lr = lr
         if dense_opt is not None:
             for group in dense_opt.param_groups:
-                group["lr"] = lr * cfg.dense_lr / cfg.lr
+                group["lr"] = cfg.dense_alpha * min(max(lr / cfg.alpha, 0.0), 1.0)
+        return lr
 
-    if cfg.keep_best_probe and probe is None:
-        raise ValueError("keep_best_probe needs the ranking check: valid_edges or valid_pct, and valid_negatives")
     best = (-1.0, 0, None)   # (hr@10, pass, model state) with keep_best_probe
-    plateau = Plateau(cfg.lr_patience, cfg.lr_factor) if cfg.lr_schedule == "plateau" else None
-    if plateau is not None and not len(valid):
-        raise ValueError("lr_schedule 'plateau' needs a validation loss: valid_pct")
-    scale = lambda: plateau.scale if plateau is not None else 1.0
+    lr = cfg.alpha
     for p in range(cfg.passes):
-        per_pass = p >= epoch_from
-        start, running, lr = time.time(), 0.0, learning_rate(cfg, p * steps_per_pass, total) * scale()
+        start, running = time.time(), 0.0
         perm = anchors[torch.randperm(len(anchors), device=graph_device, generator=gen)]
         model.train()
         if per_pass and dense_opt is not None:
@@ -562,27 +495,38 @@ def train(graph, cfg, log=print, lists=None):
             nodes = perm[b * cfg.batch_size:(b + 1) * cfg.batch_size]
             table_opt.zero_grad()
             if not per_pass:
-                lr = learning_rate(cfg, p * steps_per_pass + b, total) * scale()
-                set_lr(lr)
+                lr = set_lr(update)
                 if dense_opt is not None:
                     dense_opt.zero_grad()
-            loss = batch_loss(model, g, nodes, cfg, gen, lists, keys, negative_types)
-            loss.backward()
+            # The batch's gradient is the sum of its nodes' gradients, and its reported loss
+            # their mean, as in cloverleaf.
+            per_node = weigh(node_losses(model, g, nodes, cfg, gen, ctx), nodes, cfg, ctx)
+            loss = per_node.sum()
+            if loss.requires_grad:
+                loss.backward()
             if per_pass:
                 epoch.add(model.features.weight.grad)
             else:
-                table_opt.step()
-                if dense_opt is not None:
+                table_opt.step(update, noise_scale(cfg.noise, update, total))
+                # The attention weights move only when some node had a loss, as the table does.
+                if dense_opt is not None and float(loss.detach()) > 0:
                     dense_opt.step()
-            running = running + loss.detach() * len(nodes)
+                update += 1
+            running = running + loss.detach() / len(nodes)
         if per_pass:
-            set_lr(lr)
+            lr = set_lr(update)
             table_opt.zero_grad()
-            epoch.apply(table_opt)
+            epoch.apply(table_opt, update, noise_scale(cfg.noise, update, total))
             if dense_opt is not None:
                 dense_opt.step()
-        message = f"pass {p + 1}/{cfg.passes}: loss {float(running) / len(anchors):.5f}, lr {lr:.5f}"
+            update += 1
+        # Once-per-pass regularisation (AdamW's weight decay), at the schedule's position after
+        # the pass's last update.
+        last = max(update - 1, 1)
+        table_opt.end_pass(min(max(learning_rate(cfg.lr_schedule, cfg.alpha, last, total) / cfg.alpha, 0.0), 1.0))
+        message = f"pass {p + 1}/{cfg.passes}: loss {float(running) / max(steps_per_pass, 1):.5f}, lr {lr:.5f}"
         if len(valid):
+            # The same random numbers every pass, and no dropout.
             model.eval()
             vgen = torch.Generator(device=graph_device).manual_seed(cfg.seed + 1)
             total_vl = torch.zeros((), device=device)
@@ -590,8 +534,7 @@ def train(graph, cfg, log=print, lists=None):
                 # In training-sized batches: attention pads every row, so all the held-out nodes
                 # at once may not fit.
                 for vs in range(0, len(valid), cfg.batch_size):
-                    chunk = valid[vs:vs + cfg.batch_size]
-                    total_vl += batch_loss(model, g, chunk, cfg, vgen, lists, keys, negative_types) * len(chunk)
+                    total_vl += node_losses(model, g, valid[vs:vs + cfg.batch_size], cfg, vgen, ctx).sum()
             message += f", valid {float(total_vl) / len(valid):.5f}"
         if probe is not None:
             hr, auc = probe.evaluate(model, g)
@@ -599,11 +542,6 @@ def train(graph, cfg, log=print, lists=None):
             if cfg.keep_best_probe and hr > best[0]:
                 best = (hr, p + 1, {k: v.detach().clone() for k, v in model.state_dict().items()})
         log(f"{message} ({time.time() - start:.1f}s)")
-        # The warmup's passes don't count against the patience: the rate is still rising.
-        if plateau is not None and (p + 1) * steps_per_pass >= total // 5:
-            if plateau.update(float(total_vl) / len(valid)):
-                log(f"stopped after pass {p + 1}: the learning rate fell below lr/100")
-                break
     if best[2] is not None:
         model.load_state_dict(best[2])
         log(f"kept pass {best[1]}, held-out hr@10 {best[0]:.4f}")
@@ -618,7 +556,7 @@ def node_embeddings(model, graph, batch_size=8192):
     out = []
     for s in range(0, graph.num_nodes, batch_size):
         nodes = torch.arange(s, min(s + batch_size, graph.num_nodes), device=graph.adj_ptr.device)
-        fidx, fmask = sampling.sample_features(graph, nodes, None)
+        fidx, fmask, _ = sampling.sample_features(graph, nodes, None)
         out.append(model.embed(fidx.to(model.device), fmask.float().to(model.device)).float().cpu())
     return torch.cat(out)
 
@@ -640,26 +578,86 @@ def embed_feature_sets(model, feature_index, feature_sets):
     return model.embed(idx, w)
 
 
-def aggregator_representable(model):
-    """Whether cloverleaf's FeatureAggregator reproduces the model's node embeddings: it pools
-    features (mean, or attention as mean + out(ctx)) and maps the result into its geometry,
-    Euclidean or the Poincaré ball after tangent pooling; it has no per-feature importance,
-    norm-keeping or weighting-only attention, or midpoint pooling."""
-    pool, space = model.pool, model.space
-    space_ok = space is geometry.EUCLIDEAN or (space.name == "poincare" and space.pooling == "tangent")
-    return (space_ok and model.importance is None
-            and (not isinstance(pool, AttentionPool) or (pool.mode == "transform" and not pool.keeps_norm)))
+TYPED = ("loss", "optimizer", "loss_weighting")
+# The settings that only say how this trainer stores, places and checks things; the rest are
+# cloverleaf's EmbeddingPropagator's.
+GPU_ONLY = ("precision", "table_dtype", "graph_device", "table_device", "device", "valid_positives",
+            "valid_negatives", "keep_best_probe", "valid_edges")
+
+
+def settings(cfg):
+    """The configuration as plain values, in the form cloverleaf's EmbeddingPropagator.settings()
+    uses (typed settings as dicts tagged with their "type"; spec.to_json), in two parts: the
+    settings both trainers share, and this trainer's own."""
+    shared, own = {}, {}
+    for f in fields(cfg):
+        value = getattr(cfg, f.name)
+        (own if f.name in GPU_ONLY else shared)[f.name] = spec.to_json(value) if f.name in TYPED else value
+    if cfg.nearest_negatives is not None:
+        shared["negative_pool"] = negative_pool(cfg)
+    if cfg.geometry == "poincare" and cfg.curvature is None:
+        shared["curvature"] = 1.0
+    return shared, own
+
+
+def from_settings(shared, own=None):
+    """The Config `settings` describes; either part may leave settings out, and they then take
+    their defaults."""
+    values = {**shared, **(own or {})}
+    known = {f.name for f in fields(Config)}
+    unknown = sorted(set(values) - known)
+    if unknown:
+        raise ValueError(f"unknown settings: {', '.join(unknown)}")
+    return Config(**{k: spec.from_json(k, v) if k in TYPED and v is not None else v for k, v in values.items()
+                     if not (k in TYPED and v is None and k != "loss_weighting")})
+
+
+def load_settings(path):
+    """The Config a PREFIX.settings.json records."""
+    with open(path) as f:
+        saved = json.load(f)
+    return from_settings(saved["settings"], saved.get("gpu"))
 
 
 def export(model, graph, cfg, prefix):
-    # The model first: it's what everything else can be rebuilt from.
-    torch.save({"config": asdict(cfg), "state": model.state_dict(),
-                "feature_keys": graph.feature_keys}, prefix + ".pt")
+    """Writes the model as cloverleaf's files: PREFIX.feature-embeddings, PREFIX.aggregator and
+    PREFIX.node-embeddings, which cloverleaf loads and embeds new nodes from exactly as the
+    model does, and PREFIX.settings.json, how it was trained."""
+    shared, own = settings(cfg)
+    with open(prefix + ".settings.json", "w") as f:
+        json.dump({"trainer": "ep_gpu", "settings": shared, "gpu": own}, f, indent=1)
+    data.save_aggregator(prefix + ".aggregator", model)
+    data.save_embeddings(prefix + ".feature-embeddings", graph.feature_keys, model.features.weight.float())
     keys = list(zip(graph.node_types, graph.node_names))
     data.save_embeddings(prefix + ".node-embeddings", keys, node_embeddings(model, graph))
-    data.save_embeddings(prefix + ".feature-embeddings", graph.feature_keys, model.features.weight.float())
-    if aggregator_representable(model):
-        data.save_aggregator(prefix + ".aggregator", model)
+
+
+def _sample_arg(text):
+    return float(text) if "." in text else int(text)
+
+
+def add_config_arguments(parser):
+    """One --flag per Config field.  Typed settings take their constructor as text, e.g.
+    --loss "starspace(gamma=1.0, negatives=6)" or --optimizer "rowwise_adagrad()"."""
+    defaults = Config()
+    for f in fields(Config):
+        name, value = f.name, getattr(defaults, f.name)
+        flag = "--" + name.replace("_", "-")
+        if name in TYPED:
+            parser.add_argument(flag, type=lambda t, kind=name: spec.parse(kind, t), default=value,
+                                metavar="EXPR", help=None if value is None else f"default: {spec.text(value)}")
+        elif isinstance(value, bool):
+            parser.add_argument(flag, action="store_true")
+        elif name in ("max_features", "max_nodes"):
+            parser.add_argument(flag, type=_sample_arg, default=None)
+        elif name in ("nearest_negatives", "negative_pool", "attention_heads"):
+            parser.add_argument(flag, type=int, default=None)
+        elif name in ("curvature", "max_tangent_norm"):
+            parser.add_argument(flag, type=float, default=None)
+        elif name == "negative_types":
+            parser.add_argument(flag, type=str, default=None)
+        else:
+            parser.add_argument(flag, type=type(value), default=value)
 
 
 def main():
@@ -678,25 +676,15 @@ def main():
     p.add_argument("--shared-namespace", default=None,
                    help="With --namespace node_type, also give every token a feature in this shared "
                         "namespace; the node-type features start at zero, as offsets from it.")
-    defaults = Config()
-    for name, value in asdict(defaults).items():
-        flag = "--" + name.replace("_", "-")
-        if isinstance(value, bool):
-            p.add_argument(flag, action="store_true")
-        elif name == "max_features":
-            p.add_argument(flag, type=lambda s: float(s) if "." in s else int(s), default=None)
-        elif name in ("max_nodes", "ppr_sample", "epoch_after"):
-            p.add_argument(flag, type=int, default=None)
-        elif name == "max_tangent_norm":
-            p.add_argument(flag, type=float, default=None)
-        elif name == "negative_types":
-            p.add_argument(flag, type=str, default=None)
-        else:
-            p.add_argument(flag, type=type(value), default=value)
+    add_config_arguments(p)
     args = p.parse_args()
     if args.out is None and not args.no_export:
         p.error("--out is required unless --no-export")
-    cfg = Config(**{k: getattr(args, k) for k in asdict(defaults)})
+    cfg = Config(**{f.name: getattr(args, f.name) for f in fields(Config)})
+    try:
+        check(cfg)
+    except ValueError as e:
+        p.error(str(e))
     start = time.time()
     if args.graph_cache:
         graph = data.load_cached(args.graph_cache, args.edges, args.features, args.directed,
@@ -706,9 +694,8 @@ def main():
                           args.shared_namespace)
     print(f"loaded in {time.time() - start:.0f}s", flush=True)
     print(f"{graph.num_nodes} nodes, {len(graph.adj_idx)} directed edges, "
-          f"{graph.num_features} features; {cfg}", flush=True)
+          f"{graph.num_features} features; {json.dumps(dict(zip(('settings', 'gpu'), settings(cfg))))}", flush=True)
     log = lambda m: print(m, flush=True)
-    check_loss(cfg)
     lists = build_lists(args.edges, graph, cfg, args.directed, log) if listwise(cfg) else None
     start = time.time()
     model = train(graph, cfg, log=log, lists=lists)

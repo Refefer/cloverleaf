@@ -150,12 +150,9 @@ def save_aggregator(path, model):
     """Writes the model's pooling as a cloverleaf FeatureAggregator file, which
     `cloverleaf.FeatureAggregator.load` reads: Averaged for mean pooling, or Attention with the
     query/key/value and output projections (PyTorch Linear weights), with the Poincaré geometry
-    (curvature and clip) for a Poincaré model.  A nested reconstruction's neighbour pooling is
-    only used in training and isn't written.  Only for models train.aggregator_representable
-    accepts."""
-    from .model import AttentionPool
+    (curvature and clip) for a Poincaré model."""
     pool = model.pool
-    if not isinstance(pool, AttentionPool):
+    if pool is None:
         aggregator = cl.FeatureAggregator.Averaged()
     else:
         qkv = pool.qkv.weight.detach().float().cpu()

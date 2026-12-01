@@ -22,7 +22,7 @@ import numpy as np
 import cloverleaf as cl
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from ep_gpu import data  # noqa: E402
+from ep_gpu import EPLoss, Optimizer, data  # noqa: E402
 from ep_gpu.train import Config, export, train  # noqa: E402
 
 TOPICS, WORDS_PER_TOPIC, PRODUCTS, QUERIES = 20, 15, 1500, 3000
@@ -68,9 +68,9 @@ def main():
 
     # A general starting point: StarSpace with mean pooling, row-wise Adagrad with a bfloat16
     # table and the cosine schedule (see Training in ../README.md for task-specific choices).
-    cfg = Config(dims=32, passes=args.passes, batch_size=256, lr=0.3, loss="starspace", gamma=0.1,
-                 negatives=12, max_nodes=12, max_features=0.5, weighted_averaging=True,
-                 optimizer="rowwise_adagrad", table_dtype="bfloat16", valid_pct=0.05)
+    cfg = Config(dims=32, passes=args.passes, batch_size=256, alpha=0.3, loss=EPLoss.starspace(0.1, 12),
+                 max_nodes=12, max_features=0.5, weighted_neighbor_averaging=True,
+                 optimizer=Optimizer.rowwise_adagrad(), table_dtype="bfloat16", valid_pct=0.05)
     model = train(graph, cfg, log=lambda m: print(" ", m) if m.startswith("pass") and
                   int(m.split()[1].split("/")[0]) % 5 == 0 else None)
     prefix = os.path.join(directory, "ep")

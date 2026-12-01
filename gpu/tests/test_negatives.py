@@ -1,8 +1,10 @@
 import pytest
 import torch
 
-from ep_gpu import data, sampling
-from ep_gpu.train import Config, node_embeddings, train
+from ep_gpu import EPLoss, data, losses, sampling
+import importlib
+train_module = importlib.import_module("ep_gpu.train")
+from ep_gpu.train import Config, Context, build, check, node_embeddings, train
 
 
 def test_parse_negative_types():
@@ -26,13 +28,55 @@ def test_negative_types_pool_and_mask():
         sampling.NegativeTypes(types, {"query": ["user"]}, "cpu")
 
 
-def test_pick_allowed_draws_only_allowed_positions():
-    allowed = torch.tensor([[False, True, False, True], [True, False, False, False]])
-    pick = sampling.pick_allowed(allowed, 50, torch.Generator().manual_seed(0))
-    assert allowed.gather(1, pick).all()
-    assert sampling.pick_allowed(allowed, 0).shape == (2, 0)
-    with pytest.raises(ValueError, match="no allowed negative"):
-        sampling.pick_allowed(torch.tensor([[False, False]]), 1)
+def test_typed_negatives_draw_an_allowed_type_then_one_of_its_nodes():
+    types = ["query"] * 90 + ["product"] * 8 + ["brand"] * 2      # brands are rare
+    nt = sampling.NegativeTypes(types, {"query": ["product", "brand"]}, "cpu")
+    queries = torch.arange(90).repeat(60)
+    neg = nt.draw(queries, 4, torch.Generator().manual_seed(0))
+    assert neg.shape == (len(queries), 4) and (neg >= 90).all()
+    # Each allowed type is as likely as the other, however rare, and its nodes equally likely.
+    assert abs((neg >= 98).float().mean().item() - 0.5) < 0.02
+    share = torch.bincount(neg.flatten(), minlength=100)[90:98].float() / neg.numel()
+    assert (share - 0.5 / 8).abs().max() < 0.01
+
+
+def test_typed_negatives_are_never_the_anchor():
+    types = ["query"] * 3 + ["product"] * 2
+    nt = sampling.NegativeTypes(types, {"product": ["product"]}, "cpu")
+    products = torch.tensor([3, 4]).repeat(500)
+    neg = nt.draw(products, 3, torch.Generator().manual_seed(0))
+    assert (neg != products[:, None]).all() and (neg >= 3).all()
+
+
+def test_unmapped_anchor_types_draw_any_node():
+    types = ["query"] * 6 + ["product"] * 2
+    nt = sampling.NegativeTypes(types, {"query": ["product"]}, "cpu")
+    products = torch.tensor([6, 7]).repeat(2000)
+    neg = nt.draw(products, 2, torch.Generator().manual_seed(0))
+    assert (neg != products[:, None]).all()
+    # Uniform over the other seven nodes, not half queries and half products.
+    assert abs((neg < 6).float().mean().item() - 6 / 7) < 0.02
+
+
+def test_random_negatives_use_the_types_when_given():
+    types = ["query"] * 5 + ["product"] * 5
+    nt = sampling.NegativeTypes(types, {"query": ["product"], "product": ["query"]}, "cpu")
+    graph = type("G", (), {"num_nodes": 10})()
+    nodes = torch.arange(10).repeat(20)
+    typed = sampling.random_negatives(graph, nodes, 3, nt, torch.Generator().manual_seed(0))
+    assert ((typed >= 5) == (nodes[:, None] < 5)).all()
+    free = sampling.random_negatives(graph, nodes, 3, None, torch.Generator().manual_seed(0))
+    assert (free != nodes[:, None]).all() and set(free.flatten().tolist()) == set(range(10))
+
+
+def test_pools_are_uniform_or_in_equal_shares_per_type():
+    types = ["query"] * 90 + ["product"] * 10
+    graph = type("G", (), {"num_nodes": 100})()
+    pool = sampling.draw_pool(graph, 1000, "cpu", None, torch.Generator().manual_seed(0))
+    assert abs((pool >= 90).float().mean().item() - 0.1) < 0.03
+    nt = sampling.NegativeTypes(types, {"query": ["product"], "product": ["query"]}, "cpu")
+    pool = sampling.draw_pool(graph, 1000, "cpu", nt, torch.Generator().manual_seed(0))
+    assert (pool >= 90).sum() == 500
 
 
 @pytest.fixture
@@ -47,16 +91,16 @@ def bipartite(tmp_path):
     return data.load(str(path))
 
 
-@pytest.mark.parametrize("geometry, kwargs", [
-    ("euclidean", dict(negatives=2, hard_negatives=2)),
-    ("poincare", dict(negatives=2, hard_negatives=2, curvature=0.3)),
-    ("poincare", dict(negatives=0, hard_negatives=3)),
-    ("euclidean", dict(negatives=3, negative_types="query=product;product=query")),
-    ("poincare", dict(negatives=2, hard_negatives=2, negative_types="query=product")),
+@pytest.mark.parametrize("geometry, negatives, kwargs", [
+    ("euclidean", 2, dict(nearest_negatives=2, negative_pool=16)),
+    ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, curvature=0.3)),
+    ("euclidean", 3, dict(negative_types="query=product;product=query")),
+    ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, negative_types="query=product")),
+    ("euclidean", 3, dict(hard_negatives=2)),
 ])
-def test_mixed_and_typed_negatives_separate_the_groups(bipartite, geometry, kwargs):
-    cfg = Config(dims=8, passes=40, batch_size=4, lr=0.1, negative_pool=16, loss="starspace",
-                 gamma=0.5, geometry=geometry, device="cpu", **kwargs)
+def test_mixed_and_typed_negatives_separate_the_groups(bipartite, geometry, negatives, kwargs):
+    cfg = Config(dims=8, passes=40, batch_size=4, alpha=0.1, loss=EPLoss.starspace(0.5, negatives),
+                 geometry=geometry, valid_pct=0.0, seed=2017, device="cpu", **kwargs)
     model = train(bipartite, cfg, log=lambda m: None)
     X = node_embeddings(model, bipartite)
     names = bipartite.node_names
@@ -67,7 +111,77 @@ def test_mixed_and_typed_negatives_separate_the_groups(bipartite, geometry, kwar
     assert S[same].mean() > S[~same].mean()
 
 
-def test_negative_types_are_validated():
-    with pytest.raises(ValueError, match="negative_types"):
-        from ep_gpu.train import check_loss
-        check_loss(Config(loss="starspace", negative_types="query=product", negative_pool=None))
+@pytest.mark.parametrize("bad", [
+    dict(negative_types="query"),                                          # not ANCHOR=TYPES
+    dict(negative_types="query=product", hard_negatives=1),               # walks ignore types
+    dict(hard_negatives=1, nearest_negatives=1),
+    dict(negative_pool=8),                                                 # only with nearest_negatives
+    dict(nearest_negatives=4, negative_pool=2),
+    dict(nearest_negatives=0),
+    dict(nearest_negatives=2, loss=EPLoss.rank(0.5, 1)),                   # margin and StarSpace only
+    dict(hard_negatives=-1),
+])
+def test_negative_settings_are_validated(bad):
+    with pytest.raises(ValueError):
+        check(Config(**{"loss": EPLoss.starspace(0.5, 1), **bad}))
+
+
+def nearest_setup(bipartite, monkeypatch, pool, k, negative_types=None):
+    """One batch's reconstruction loss with a fixed pool, recording the negatives it embedded
+    and the mask the loss got."""
+    cfg = Config(dims=8, loss=EPLoss.starspace(0.5, 2), nearest_negatives=k, negative_pool=len(pool),
+                 negative_types=negative_types, valid_pct=0.0, device="cpu")
+    model, _, _ = build(cfg, bipartite.num_features, torch.device("cpu"))
+    ctx = Context.build(bipartite, cfg)
+    monkeypatch.setattr(sampling, "draw_pool", lambda *a, **kw: torch.tensor(pool))
+    seen = {}
+    real = losses.starspace
+
+    def starspace(t, h, hu, gamma, space, valid=None):
+        seen["valid"], seen["hu"] = valid, hu
+        return real(t, h, hu, gamma, space, valid)
+    embedded = []
+    real_embed = train_module._embed_nodes
+    monkeypatch.setattr(losses, "starspace", starspace)
+    monkeypatch.setattr(train_module, "_embed_nodes",
+                        lambda m, g, ids, *a, **kw: (embedded.append(ids.clone()), real_embed(m, g, ids, *a, **kw))[1])
+    nodes = torch.arange(bipartite.num_nodes)
+    per_node, has = train_module.reconstruction_loss(model, bipartite, nodes, cfg, torch.Generator().manual_seed(0), ctx)
+    return nodes, embedded[-1], seen["valid"], per_node
+
+
+def test_nearest_negatives_leave_out_the_anchor_its_neighbours_and_other_types(bipartite, monkeypatch):
+    g = bipartite
+    keys = sampling.edge_keys(g)
+    nodes, neg, valid, _ = nearest_setup(g, monkeypatch, list(range(g.num_nodes)), 3, "query=product")
+    assert neg.shape == (g.num_nodes, 5) and valid[:, :2].all(), "two random negatives, then three nearest"
+    hard = neg[:, 2:]
+    ok = valid[:, 2:]
+    assert ok.all(), "the pool has enough eligible nodes for everyone"
+    assert (hard != nodes[:, None]).all()
+    assert not sampling.are_neighbours(keys, g.num_nodes, nodes, hard).any()
+    is_query = torch.tensor([t == "query" for t in g.node_types])
+    assert torch.tensor([g.node_types[i] == "product" for i in hard[is_query].flatten().tolist()]).all()
+    assert (hard.sort(1).values.diff(dim=1) != 0).all(), "distinct pool nodes"
+
+
+def test_nearest_negatives_are_masked_when_the_pool_runs_short(bipartite, monkeypatch):
+    g = bipartite
+    q0, other_group_product = g.node_id("query", "q0_0"), g.node_id("product", "p1_0")
+    own_product = g.node_id("product", "p0_0")
+    # The pool: the anchor itself, one of its neighbours and one eligible node.
+    nodes, neg, valid, per_node = nearest_setup(g, monkeypatch, [q0, own_product, other_group_product], 2)
+    row = valid[q0, 2:].tolist()
+    assert row == [True, False], "one eligible pool node, so one of the two slots is padding"
+    assert neg[q0, 2].item() == other_group_product
+    assert torch.isfinite(per_node).all()
+
+
+def test_masked_negative_slots_add_nothing_to_the_loss():
+    torch.manual_seed(0)
+    t, h, hu = torch.randn(3, 4), torch.randn(3, 4), torch.randn(3, 5, 4)
+    valid = torch.tensor([[True] * 5, [True, True, False, False, False], [True] + [False] * 4])
+    for fn in (losses.margin, losses.starspace):
+        masked = fn(t, h, hu, 1.0, valid=valid)
+        for row, n in enumerate([5, 2, 1]):
+            assert torch.allclose(masked[row], fn(t[row:row + 1], h[row:row + 1], hu[row:row + 1, :n], 1.0)[0])

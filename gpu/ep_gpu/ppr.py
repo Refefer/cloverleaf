@@ -1,5 +1,5 @@
 """Personalised PageRank lists for the listwise losses, built by cloverleaf (cloverleaf.ppr_lists,
-the lists its PprRankLearner trains on).
+the lists its own trainer uses).
 
 Random walks with restart from each node, following edges in proportion to their weight, score
 each node reached count / (walks * degree^beta), so beta > 0 discounts popular nodes.  A node's
@@ -42,23 +42,17 @@ def ppr_lists(edges_path, graph, k, walks, steps, beta=0.8, compression=1.0,
     return PprLists(nodes.to(graph.adj_idx.dtype), weights)
 
 
-SAMPLE_BY = ("weight", "uniform")
-
-
-def subsample(nodes, weights, count, by="weight", generator=None):
+def subsample(nodes, weights, count, by_weight=True, generator=None):
     """`count` entries of each list, without replacement: in proportion to their weight (by the
-    Gumbel top-k trick) or uniformly.  The drawn entries' weights are renormalised to sum to 1 and
-    each row is sorted by descending weight, as the listwise losses expect; rows with fewer than
-    `count` entries keep them all, padded with weight 0."""
-    if by not in SAMPLE_BY:
-        raise ValueError(f"by must be one of {', '.join(SAMPLE_BY)}, got {by!r}")
+    Gumbel top-k trick) or uniformly.  The drawn entries keep their order in the list and their
+    weights are renormalised to sum to 1; rows with fewer than `count` entries keep them all,
+    padded with weight 0."""
     valid = weights > 0
     u = torch.rand(weights.shape, device=weights.device, generator=generator).clamp(min=1e-20)
     gumbel = -torch.log(-torch.log(u))
-    keys = gumbel + (torch.log(weights.clamp(min=1e-30)) if by == "weight" else 0)
+    keys = gumbel + (torch.log(weights.clamp(min=1e-30)) if by_weight else 0)
     keys = keys.masked_fill(~valid, float("-inf"))
-    pick = keys.topk(min(count, weights.shape[1]), dim=1).indices
+    pick = keys.topk(min(count, weights.shape[1]), dim=1).indices.sort(dim=1).values
     drawn_w = torch.gather(weights, 1, pick)
     drawn_w = drawn_w / drawn_w.sum(1, keepdim=True).clamp(min=1e-30)
-    order = torch.argsort(drawn_w, dim=1, descending=True, stable=True)
-    return torch.gather(torch.gather(nodes, 1, pick), 1, order), torch.gather(drawn_w, 1, order)
+    return torch.gather(nodes, 1, pick), drawn_w

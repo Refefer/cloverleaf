@@ -25,7 +25,7 @@ _spec.loader.exec_module(rp)
 
 import sys
 sys.path.insert(0, os.path.join(HERE, ".."))
-from ep_gpu import data  # noqa: E402
+from ep_gpu import EPLoss, data  # noqa: E402
 from ep_gpu.train import Config, node_embeddings, train  # noqa: E402
 
 
@@ -70,8 +70,8 @@ def main():
         edges, feats = write_files(ds, tmp)
 
         graph = data.load(edges, feats, namespace="feat")
-        cfg = Config(dims=128, passes=args.passes, batch_size=64, lr=0.001, lr_schedule="constant",
-                     init="glorot", loss="margin", gamma=args.gamma, negatives=1)
+        cfg = Config(dims=128, passes=args.passes, batch_size=64, alpha=0.001, lr_schedule="constant",
+                     init="glorot", loss=EPLoss.margin(args.gamma, 1), valid_pct=0.0, seed=2017)
         start = time.time()
         model = train(graph, cfg, log=lambda m: None)
         gpu_time = time.time() - start

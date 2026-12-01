@@ -4,14 +4,21 @@ import pytest
 import torch
 
 from ep_gpu import losses
-from ep_gpu.model import AttentionPool, EPModel, MeanPool, weighted_mean
+from ep_gpu.geometry import EUCLIDEAN, make
+from ep_gpu.model import AttentionPool, EPModel, weighted_mean
+
+
+def reference_pool(model, f, w):
+    """The model's pooling over padded tokens, without the deduplicated lookup."""
+    x = model.features(f)
+    return model.pool(x, w) if model.attention else weighted_mean(x, w)
 
 
 def test_mean_pool_ignores_padding_and_empty_rows_are_zero():
     x = torch.tensor([[[1., 0.], [3., 2.], [100., 100.]],
                       [[5., 5.], [7., 7.], [9., 9.]]])
     w = torch.tensor([[1., 1., 0.], [0., 0., 0.]])
-    out = MeanPool()(x, w)
+    out = weighted_mean(x, w)
     assert torch.allclose(out[0], torch.tensor([2., 1.]))
     assert torch.allclose(out[1], torch.zeros(2))
 
@@ -105,18 +112,18 @@ def test_rankspace_is_the_sum():
                           losses.starspace(t, h, hu, 0.4) + losses.rank(t, h, hu, 0.4))
 
 
-@pytest.mark.parametrize("pooling", ["mean", "attention"])
-def test_deduplicated_embedding_matches_the_padded_reference(pooling):
+@pytest.mark.parametrize("heads", [None, 2])
+def test_deduplicated_embedding_matches_the_padded_reference(heads):
     torch.manual_seed(0)
-    m = EPModel(30, 8, pooling=pooling, heads=2, seed=0)
-    if pooling == "attention":
+    m = EPModel(30, 8, attention_heads=heads, seed=0)
+    if heads is not None:
         torch.nn.init.normal_(m.pool.out.weight)
     # Repeated features within and across rows and groups, padding, and a row with no tokens.
     a = (torch.tensor([[1, 2, 2, 0], [3, 4, 0, 0]]), torch.tensor([[1., 1., 2., 0.], [1., 1., 0., 0.]]))
     b = (torch.tensor([[2, 5, 1], [0, 0, 0]]), torch.tensor([[0.5, 1., 1.], [0., 0., 0.]]))
     got = m.embed_groups([a, b])
     for (f, w), out in zip([a, b], got):
-        assert torch.allclose(out, m.pool(m.features(f), w), atol=1e-5)
+        assert torch.allclose(out, reference_pool(m, f, w), atol=1e-5)
 
 
 def test_deduplicated_embedding_gives_the_same_gradients():
@@ -126,7 +133,7 @@ def test_deduplicated_embedding_gives_the_same_gradients():
     grads = []
     for dedup in (True, False):
         m = EPModel(5, 4, seed=1)
-        out = m.embed(f, w) if dedup else m.pool(m.features(f), w)
+        out = m.embed(f, w) if dedup else reference_pool(m, f, w)
         (out ** 2).sum().backward()
         grads.append(m.features.weight.grad.to_dense())
     assert torch.allclose(grads[0], grads[1], atol=1e-6)
@@ -142,25 +149,53 @@ def test_attention_handles_any_dims_and_heads(dims, heads):
     assert out.shape == (2, dims) and torch.isfinite(out).all()
 
 
-def test_infonce_is_cross_entropy_over_scaled_cosines():
+def test_infonce_is_cross_entropy_over_scaled_similarities():
     t = torch.tensor([[1., 0.]])
     h = torch.tensor([[2., 0.]])
     hu = torch.tensor([[[0., 3.], [-1., 0.]]])
+    pos, neg = EUCLIDEAN.similarity(h, t), EUCLIDEAN.similarity(hu, h[:, None, :])
+    assert torch.allclose(pos, torch.tensor([1.0])) and torch.allclose(neg, torch.tensor([[0.0, -1.0]]), atol=1e-6)
     logits = torch.tensor([1.0, 0.0, -1.0]) / 0.5
     expected = -torch.log_softmax(logits, dim=0)[0]
-    assert torch.allclose(losses.infonce(t, h, hu, 0.5), expected[None], atol=1e-6)
+    assert torch.allclose(losses.infonce(pos, neg, 0.5), expected[None], atol=1e-6)
 
 
-def test_infonce_pool_matches_gathering_every_pool_node():
+def test_infonce_excluded_negatives_leave_the_softmax():
     torch.manual_seed(0)
-    t, h, pool = torch.randn(3, 4), torch.randn(3, 4), torch.randn(5, 4)
-    nodes, pool_nodes = torch.tensor([7, 2, 9]), torch.tensor([1, 2, 3, 4, 5])
-    exclude = pool_nodes[None, :] == nodes[:, None]
-    got = losses.infonce_pool(t, h, pool, exclude, 0.1)
+    pos, neg = torch.randn(3), torch.randn(3, 5)
+    exclude = torch.tensor([[False] * 5, [True, False, True, False, False], [True] * 5])
+    got = losses.infonce(pos, neg, 0.1, exclude)
     for i in range(3):
-        keep = ~exclude[i]
-        ref = losses.infonce(t[i:i + 1], h[i:i + 1], pool[keep][None], 0.1)
-        assert torch.allclose(got[i], ref[0], atol=1e-5)
+        kept = neg[i][~exclude[i]]
+        want = -torch.log_softmax(torch.cat([pos[i:i + 1], kept]) / 0.1, 0)[0]
+        assert torch.allclose(got[i], want, atol=1e-5)
+    assert got[2].item() == 0, "nothing to compete with"
+
+
+def test_infonce_in_the_poincare_ball_scores_by_negative_distance():
+    space = make("poincare", 0.7)
+    torch.manual_seed(0)
+    t, h, hu = (space.to_space(torch.randn(*shape) * 0.5) for shape in ((2, 4), (2, 4), (2, 3, 4)))
+    got = losses.infonce(space.similarity(h, t), space.similarity(hu, h[:, None, :]), 0.3)
+    for i in range(2):
+        d = torch.stack([space.distance(h[i], t[i])] + [space.distance(h[i], hu[i, j]) for j in range(3)])
+        assert torch.allclose(got[i], -torch.log_softmax(-d / 0.3, 0)[0], atol=1e-5)
+
+
+def test_contrastive_averages_its_non_zero_terms():
+    t = torch.tensor([[1., 0.]])
+    h = torch.tensor([[1., 1.]])                      # cos(t, h) = 0.7071
+    hu = torch.tensor([[[0., 2.], [-1., -1.], [2., 2.]]])   # cos(h, hu) = 0.7071, -1, 1
+    c = 2 ** -0.5
+    # positive term max(0, 0.9 - c); negatives max(0, c - 0.1), max(0, -1 - 0.1) = 0, max(0, 1 - 0.1)
+    terms = [0.9 - c, c - 0.1, 0.9]
+    assert torch.allclose(losses.contrastive(t, h, hu, 0.9, 0.1), torch.tensor([sum(terms) / 3]), atol=1e-6)
+    # A satisfied positive term (margin below the cosine) isn't counted.
+    assert torch.allclose(losses.contrastive(t, h, hu, 0.5, 0.1), torch.tensor([(c - 0.1 + 0.9) / 2]), atol=1e-6)
+    # Nothing violated: 0.
+    assert losses.contrastive(t, h, hu[:, 1:2], 0.5, 0.1).item() == 0
+    with pytest.raises(ValueError):
+        losses.contrastive(t, h, hu, 0.9, 0.1, make("poincare", 1.0))
 
 
 def _listwise_case():
@@ -181,7 +216,7 @@ def test_listnet_is_cross_entropy_against_the_list_weights():
         assert torch.allclose(got[b], -(pos_w[b, :k] * log_p[:k]).sum())
 
 
-def test_passive_listnet_skips_positives_already_as_likely_as_their_weight():
+def test_passive_listnet_skips_positives_already_more_likely_than_their_weight():
     pos_logits = torch.tensor([[5.0, -5.0]])
     pos_w = torch.tensor([[0.5, 0.5]])
     neg_logits = torch.tensor([[-5.0]])
@@ -233,8 +268,7 @@ def test_approxndcg_matches_exact_ndcg_at_low_temperature():
     assert losses.approxndcg(torch.zeros(1, 2), torch.zeros(1, 2), torch.zeros(1, 3)).item() == 0
 
 
-def test_approxndcg_matches_cloverleafs():
-    """The same quantity as cloverleaf's PprRank approxndcg (checked there against exact NDCG)."""
+def test_approxndcg_is_one_minus_the_smooth_ndcg():
     pos_logits, pos_w, neg_logits = _listwise_case()
     got = losses.approxndcg(pos_logits, pos_w, neg_logits)
     for b in range(2):
@@ -268,9 +302,52 @@ def test_embedding_dropout_only_in_training():
             EPModel(20, 8, embedding_dropout=bad)
 
 
-@pytest.mark.parametrize("loss", ["starspace", "listnet"])
-def test_embedding_dropout_trains(tmp_path, loss):
-    from ep_gpu import data
+def test_embedding_dropout_masks_each_occurrence_of_a_feature_separately():
+    model = EPModel(5, 64, seed=1, embedding_dropout=0.5)
+    model.train()
+    ids = torch.tensor([[1], [1]])
+    torch.manual_seed(0)
+    out = model.embed(ids, torch.ones(2, 1))
+    assert not torch.equal(out[0], out[1])
+    kept = out != 0
+    assert torch.allclose(out[kept], (2 * model.features.weight[1].expand(2, -1))[kept]), "kept coordinates scale by 1 / (1 - p)"
+
+
+def test_attention_dropout_is_on_the_added_term_and_only_in_training():
+    torch.manual_seed(0)
+    pool = AttentionPool(8, 2, dropout=0.5)
+    torch.nn.init.normal_(pool.out.weight)
+    x, w = torch.randn(2, 4, 8), torch.ones(2, 4)
+    mean = weighted_mean(x, w)
+    pool.eval()
+    whole = pool(x, w) - mean
+    assert torch.allclose(pool(x, w), pool(x, w))
+    pool.train()
+    added = pool(x, w) - mean
+    dropped = added.abs() < 1e-7
+    assert dropped.any() and not dropped.all()
+    assert torch.allclose(added[~dropped], 2 * whole[~dropped], atol=1e-5)
+    for bad in (-0.1, 1.0):
+        with pytest.raises(ValueError):
+            AttentionPool(8, 2, dropout=bad)
+    with pytest.raises(ValueError):
+        EPModel(10, 8, attention_dropout=0.2)              # needs attention pooling
+
+
+def test_dropout_can_be_switched_off_for_a_call_while_training():
+    model = EPModel(20, 8, attention_heads=2, seed=1, embedding_dropout=0.5, attention_dropout=0.5)
+    torch.nn.init.normal_(model.pool.out.weight)
+    ids, w = torch.tensor([[1, 2, 3]]), torch.ones(1, 3)
+    model.train()
+    a, = model.embed_groups([(ids, w)], dropout=False)
+    b, = model.embed_groups([(ids, w)], dropout=False)
+    model.eval()
+    assert torch.equal(a, b) and torch.allclose(a, model.embed_groups([(ids, w)])[0])
+
+
+@pytest.mark.parametrize("listwise", [False, True])
+def test_embedding_dropout_trains(tmp_path, listwise):
+    from ep_gpu import EPLoss, Negatives, PprLists, data
     from ep_gpu.train import Config, node_embeddings, train, build_lists
     path = tmp_path / "g.edges"
     with open(path, "w") as f:
@@ -279,10 +356,11 @@ def test_embedding_dropout_trains(tmp_path, loss):
                 for j in range(i + 1, base + 10):
                     f.write(f"n\t{i}\tn\t{j}\t1\n")
     graph = data.load(str(path))
-    cfg = Config(dims=8, passes=30, batch_size=4, lr=0.1, negatives=3, negative_pool=16, loss=loss,
-                 gamma=0.1 if loss == "listnet" else 0.5, ppr_k=5, ppr_walks=200, embedding_dropout=0.3,
-                 device="cpu", seed=3)
-    lists = build_lists(str(path), graph, cfg, log=lambda m: None) if loss == "listnet" else None
+    loss = (EPLoss.listnet(0.1, PprLists(k=5, walks=200, steps=0.5), Negatives.sampled(3)) if listwise
+            else EPLoss.starspace(0.5, 3))
+    cfg = Config(dims=8, passes=30, batch_size=4, alpha=0.1, loss=loss, embedding_dropout=0.3,
+                 valid_pct=0.0, device="cpu", seed=3)
+    lists = build_lists(str(path), graph, cfg, log=lambda m: None) if listwise else None
     model = train(graph, cfg, log=lambda m: None, lists=lists)
     X = torch.nn.functional.normalize(node_embeddings(model, graph), dim=1)
     S = X @ X.T

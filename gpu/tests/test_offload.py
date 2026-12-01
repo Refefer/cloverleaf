@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from ep_gpu import data
+from ep_gpu import EPLoss, Optimizer, data
 from ep_gpu.model import EPModel
 from ep_gpu.train import Config, node_embeddings, train
 
@@ -19,11 +19,11 @@ def two_cliques(tmp_path):
 
 
 @cuda
-@pytest.mark.parametrize("pooling", ["mean", "attention"])
-def test_table_in_host_memory_gives_the_same_embeddings_and_gradients(pooling):
+@pytest.mark.parametrize("heads", [None, 2])
+def test_table_in_host_memory_gives_the_same_embeddings_and_gradients(heads):
     torch.manual_seed(0)
-    on_gpu = EPModel(30, 16, pooling=pooling, heads=2, seed=0).cuda()
-    offloaded = EPModel(30, 16, pooling=pooling, heads=2, seed=0).cuda()
+    on_gpu = EPModel(30, 16, attention_heads=heads, seed=0).cuda()
+    offloaded = EPModel(30, 16, attention_heads=heads, seed=0).cuda()
     offloaded.load_state_dict(on_gpu.state_dict())
     offloaded.features.cpu()
     offloaded.device = "cuda"
@@ -40,11 +40,11 @@ def test_table_in_host_memory_gives_the_same_embeddings_and_gradients(pooling):
 
 
 @cuda
-@pytest.mark.parametrize("pooling", ["mean", "attention"])
-def test_training_with_graph_and_table_in_host_memory(two_cliques, pooling):
-    cfg = Config(dims=16, passes=60, batch_size=8, lr=0.05, negatives=3, pooling=pooling, heads=2,
-                 graph_device="cpu", table_device="cpu", optimizer="rowwise_adagrad",
-                 table_dtype="bfloat16", device="cuda", seed=3)
+@pytest.mark.parametrize("heads", [None, 2])
+def test_training_with_graph_and_table_in_host_memory(two_cliques, heads):
+    cfg = Config(dims=16, passes=60, batch_size=8, alpha=0.05, loss=EPLoss.margin(1.0, 3), attention_heads=heads,
+                 graph_device="cpu", table_device="cpu", optimizer=Optimizer.rowwise_adagrad(),
+                 table_dtype="bfloat16", valid_pct=0.0, device="cuda", seed=3)
     model = train(two_cliques, cfg, log=lambda m: None)
     assert model.features.weight.device.type == "cpu" and model.features.weight.is_pinned()
     e = torch.nn.functional.normalize(node_embeddings(model, two_cliques).float(), dim=1)
@@ -60,9 +60,9 @@ def test_unknown_placement_is_rejected(two_cliques):
 
 @cuda
 def test_epoch_updates_with_the_table_in_host_memory(two_cliques):
-    cfg = Config(dims=16, passes=60, batch_size=4, lr=0.2, loss="starspace", gamma=0.5, negatives=3,
-                 table_device="cpu", optimizer="rowwise_adagrad", table_dtype="bfloat16",
-                 update_frequency="epoch", device="cuda", seed=3)
+    cfg = Config(dims=16, passes=60, batch_size=4, alpha=0.2, loss=EPLoss.starspace(0.5, 3),
+                 table_device="cpu", optimizer=Optimizer.rowwise_adagrad(), table_dtype="bfloat16",
+                 update_frequency="epoch", valid_pct=0.0, device="cuda", seed=3)
     model = train(two_cliques, cfg, log=lambda m: None)
     assert model.features.weight.device.type == "cpu"
     e = torch.nn.functional.normalize(node_embeddings(model, two_cliques).float(), dim=1)

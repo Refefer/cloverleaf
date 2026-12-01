@@ -1,6 +1,5 @@
-"""Checks against cloverleaf itself: the same nodes in the same order, the same features, and, with
-mean pooling, node embeddings that cloverleaf's averaged embedder rebuilds from the exported
-feature table.  ep_gpu loads through cloverleaf, so these check the pieces around loading:
+"""Checks against cloverleaf itself: the same nodes in the same order, the same features, and node
+embeddings that cloverleaf's embedder rebuilds from the exported feature table and aggregator.  ep_gpu loads through cloverleaf, so these check the pieces around loading:
 export, the aggregator, and pruning against cloverleaf's own."""
 import numpy as np
 import pytest
@@ -8,7 +7,7 @@ import torch
 
 import cloverleaf as cl
 
-from ep_gpu import data
+from ep_gpu import EPLoss, data
 from ep_gpu.train import Config, export, train
 
 
@@ -46,7 +45,7 @@ def test_same_nodes_in_the_same_order(files):
 
 def test_mean_pooled_embeddings_match_cloverleafs_averaged_embedder(files, tmp_path):
     ours = data.load(*files)
-    cfg = Config(dims=6, passes=3, batch_size=2, device="cpu", seed=5)
+    cfg = Config(dims=6, passes=3, batch_size=2, alpha=0.01, valid_pct=0.0, device="cpu", seed=5)
     model = train(ours, cfg, log=lambda m: None)
     prefix = str(tmp_path / "ep")
     export(model, ours, cfg, prefix)
@@ -75,7 +74,7 @@ def test_pruning_matches_cloverleafs_prune_min_count(files, min_count):
 
 def test_mean_pooling_exports_an_averaged_aggregator(files, tmp_path):
     ours = data.load(*files)
-    cfg = Config(dims=6, passes=1, batch_size=2, device="cpu", seed=5)
+    cfg = Config(dims=6, passes=1, batch_size=2, alpha=0.01, valid_pct=0.0, device="cpu", seed=5)
     prefix = str(tmp_path / "ep")
     export(train(ours, cfg, log=lambda m: None), ours, cfg, prefix)
     assert open(prefix + ".aggregator").read() == "Averaged\n"
@@ -88,8 +87,8 @@ def test_attention_pooled_embeddings_match_cloverleafs_attention_embedder(files,
     to width 8, so the padding is exercised too."""
     from ep_gpu.train import embed_feature_sets
     ours = data.load(*files)
-    cfg = Config(dims=13, passes=20, batch_size=2, lr=0.1, dense_lr=0.05, pooling="attention", heads=2,
-                 precision="fp32", device="cpu", seed=5)
+    cfg = Config(dims=13, passes=20, batch_size=2, alpha=0.1, dense_alpha=0.05, attention_heads=2,
+                 valid_pct=0.0, precision="fp32", device="cpu", seed=5)
     model = train(ours, cfg, log=lambda m: None)
     assert model.pool.out.weight.abs().max() > 1e-3, "the output projection should have trained"
     prefix = str(tmp_path / "ep")
@@ -118,9 +117,9 @@ def test_poincare_models_rebuild_exactly_in_cloverleaf(files, tmp_path, pooling,
     node, and a new feature set, as the GPU model does, and ranks them by the same distances."""
     from ep_gpu.train import embed_feature_sets
     ours = data.load(*files)
-    extra = dict(pooling="attention", heads=2, dense_lr=0.05) if pooling == "attention" else {}
-    cfg = Config(dims=13, passes=20, batch_size=2, lr=0.1, loss="starspace", gamma=1.0, geometry="poincare",
-                 curvature=0.3, max_tangent_norm=clip, precision="fp32", device="cpu", seed=5, **extra)
+    extra = dict(attention_heads=2, dense_alpha=0.05) if pooling == "attention" else {}
+    cfg = Config(dims=13, passes=20, batch_size=2, alpha=0.1, loss=EPLoss.starspace(1.0, 1), geometry="poincare",
+                 curvature=0.3, max_tangent_norm=clip, valid_pct=0.0, precision="fp32", device="cpu", seed=5, **extra)
     model = train(ours, cfg, log=lambda m: None)
     prefix = str(tmp_path / "ep")
     export(model, ours, cfg, prefix)
@@ -148,12 +147,21 @@ def test_poincare_models_rebuild_exactly_in_cloverleaf(files, tmp_path, pooling,
     assert np.allclose(embedder.embed_adhoc(new_node, feature_embs), ours_new, atol=1e-5)
 
 
-@pytest.mark.parametrize("kwargs", [dict(feature_importance=True), dict(poincare_pooling="midpoint"),
-                                    dict(pooling="attention", heads=2, attention_keeps_norm=True)])
-def test_models_cloverleaf_cant_reproduce_export_no_aggregator(files, tmp_path, kwargs):
-    import os
+@pytest.mark.parametrize("kwargs", [dict(), dict(attention_heads=2), dict(geometry="poincare"),
+                                    dict(geometry="poincare", attention_heads=2, max_tangent_norm=1.5),
+                                    dict(attention_heads=2, attention_dropout=0.5, embedding_dropout=0.3)])
+def test_every_model_exports_an_aggregator_cloverleaf_rebuilds_the_nodes_from(files, tmp_path, kwargs):
+    """Whatever the pooling, geometry or dropout, cloverleaf's NodeEmbedder with the exported
+    aggregator rebuilds the exported node embeddings from the exported feature table."""
     ours = data.load(*files)
-    cfg = Config(dims=8, passes=1, batch_size=2, geometry="poincare", device="cpu", **kwargs)
+    cfg = Config(dims=8, passes=3, batch_size=2, alpha=0.05, dense_alpha=0.05, valid_pct=0.0, precision="fp32",
+                 device="cpu", seed=5, **kwargs)
     prefix = str(tmp_path / "ep")
     export(train(ours, cfg, log=lambda m: None), ours, cfg, prefix)
-    assert os.path.exists(prefix + ".pt") and not os.path.exists(prefix + ".aggregator")
+    aggregator = cl.FeatureAggregator.load(prefix + ".aggregator")
+    graph, features = cloverleaf_features(*files)
+    feature_embs = cl.NodeEmbeddings.load(prefix + ".feature-embeddings", cl.Distance.Cosine)
+    rebuilt = cl.NodeEmbedder(aggregator).embed_feature_set(features, feature_embs)
+    exported = cl.NodeEmbeddings.load(prefix + ".node-embeddings", cl.Distance.Cosine)
+    for node in graph.vocab():
+        assert np.allclose(rebuilt.get_embedding(node), exported.get_embedding(node), atol=1e-5), node
