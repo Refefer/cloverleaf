@@ -269,10 +269,15 @@ def collect(tmp):
     bad_warm = cl.NodeEmbeddings.new_from_list([(("x", "1"), [1.0] * 8)], cl.Distance.Cosine)
     err("ep mismatched warm", lambda: ep.learn_features(g, fs_e, bad_warm))
     emit("ep mismatched warm untouched", bad_warm.dims())
-    pr_l = cl.PprRankLearner(0.01, 32, 8, 1, 0.3, 5, 5, 2, valid_pct=0.0)
+    listnet = cl.EPLoss.listnet(0.5, cl.PprLists(5, 5, 0.3), cl.Negatives.sampled(2), passive=True)
+    ep_l = cl.EmbeddingPropagator(0.01, listnet, 32, 8, 1, 1, valid_pct=0.0, indicator=False)
     fs_r = cl.FeatureSet.new_from_graph(g)
-    fr = pr_l.learn_features(g, fs_r, indicator=False, seed=1)
-    emit("pprrank", (fr.dims(), fr.len()))
+    fr = ep_l.learn_features(g, fs_r)
+    emit("ep listnet", (fr.dims(), fr.len()))
+    emit("ep listnet repr", repr(listnet))
+    emit("ep settings", ep.settings())
+    emit("optimizers", [repr(o) for o in (cl.Optimizer.rowwise_adam(), cl.Optimizer.rowwise_adagrad())])
+    err("ppr rank learner", lambda: cl.PprRankLearner)
 
     return results
 

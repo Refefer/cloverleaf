@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 use std::ops::Deref;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pyo3::prelude::*;
 use pyo3::exceptions::{PyValueError,PyIOError,PyKeyError,PyIndexError,PyTypeError,PyRuntimeError};
 use pyo3::buffer::PyBuffer;
-use pyo3::types::{PyByteArray, PyBytes};
+use pyo3::types::{PyByteArray, PyBytes, PyDict};
 use rand::prelude::*;
 use rand_xorshift::XorShiftRng;
 
@@ -33,9 +33,9 @@ use crate::algos::ann::{Ann, ANN_SEED};
 use crate::algos::connected::connected_components;
 use crate::algos::dist::DistanceEmbedder as CoreDistanceEmbedder;
 use crate::algos::ep::attention::AttentionWeights;
-use crate::algos::ep::{EmbeddingPropagation,LossWeighting as EPLW};
-use crate::algos::ep::loss::Loss;
-use crate::algos::ep::model::FeatureModel;
+use crate::algos::ep::{EmbeddingPropagation,LossWeighting as EPLW,LearningRateSchedule,EmbeddingInit,UpdateFrequency};
+use crate::algos::ep::loss::{Loss, Negatives as CoreNegatives, ListSample as CoreListSample, ListObjective};
+use crate::algos::ep::model::{Dropout, FeatureModel};
 use crate::algos::ep::negatives::{HardNegatives, NearestNegatives, NegativeTypes};
 use crate::algos::feat_propagation::{DEFAULT_THRESHOLD as PROPAGATION_THRESHOLD, DEFAULT_MAX_ITERS as PROPAGATION_MAX_ITERS};
 use crate::algos::graph_ann::{GraphAnn as CoreGraphAnn, GRAPH_ANN_SEED};
@@ -44,8 +44,8 @@ use crate::algos::instantembedding::{InstantEmbeddings as IE,Estimator};
 use crate::algos::lpa::ClusterLpa;
 use crate::algos::lsr::{LSR as ALSR, TournamentBuilder as CoreTournamentBuilder, Tournament as CoreTournament};
 use crate::algos::pprembed::PPREmbed;
-use crate::algos::pprrank::{PprRank, Loss as PprLoss};
-use crate::algos::grad_utils::optimizer::{OptimizerKind, WeightDecay};
+use crate::algos::pprrank::PprListOptions;
+use crate::algos::grad_utils::optimizer::{FeatureOptimizer, Optimizer as CoreOptimizer, OptimizerKind, WeightDecay};
 use crate::algos::policy_evaluation::{PolicyEvaluation as PEA, NodeRewards};
 use crate::algos::rwr::{RWR,SparsePpr,ROLLOUT_SEED,seeded_rollouts};
 use crate::algos::slpa::Slpa;
@@ -998,8 +998,7 @@ impl LossWeighting {
 
 }
 
-/// Optimizer used by the learners (EmbeddingPropagator, PprRankLearner) to update the feature
-/// embeddings.
+/// Optimizer EmbeddingPropagator updates the feature embeddings with.
 #[pyclass(name = "Optimizer", from_py_object)]
 #[derive(Clone)]
 struct OptimizerSpec {
@@ -1042,12 +1041,300 @@ impl OptimizerSpec {
         Ok(OptimizerSpec { kind: OptimizerKind::adamw(weight_decay.unwrap_or(WeightDecay::DEFAULT))? })
     }
 
+    ///    Row-wise Adam: Adam's first moment per coordinate, but one second moment per feature,
+    ///    the running mean of the gradient's mean square: v = b2 v + (1 - b2) mean(g^2), and the
+    ///    step is lr * (m / (1 - b1^t)) / (sqrt(v / (1 - b2^t)) + eps).  A third less optimizer
+    ///    state than Adam.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self
+    ///
+    #[staticmethod]
+    pub fn rowwise_adam() -> Self {
+        OptimizerSpec { kind: OptimizerKind::RowwiseAdam }
+    }
+
+    ///    Row-wise Adagrad: one accumulator per feature, v += mean(g^2), and the step is
+    ///    lr * g / (sqrt(v) + eps).  No momentum or bias correction; one float of optimizer state
+    ///    per feature.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self
+    ///
+    #[staticmethod]
+    pub fn rowwise_adagrad() -> Self {
+        OptimizerSpec { kind: OptimizerKind::RowwiseAdagrad }
+    }
+
+    ///    Applies a sequence of sparse updates to a table of weights with this optimizer, as
+    ///    training does, and returns the resulting weights.  For checking the update rule.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    weights : List[List[Float]]
+    ///        The table's rows.
+    ///
+    ///    updates : List[Dict[Int, List[Float]]]
+    ///        One entry per update, in order: update i is step i + 1.  Each maps a row to its
+    ///        gradient; rows left out aren't touched.
+    ///
+    ///    alpha : Float
+    ///        Learning rate of every update.
+    ///
+    ///    Returns
+    ///    -------
+    ///    List[List[Float]] - Can throw exception
+    ///        The weights after the updates.  AdamW's weight decay happens at the end of a pass,
+    ///        not in an update, so it isn't applied here.
+    ///
+    pub fn apply(&self, weights: Vec<Vec<f32>>, updates: Vec<HashMap<usize, Vec<f32>>>, alpha: f32) -> PyResult<Vec<Vec<f32>>> {
+        let dims = weights.first().map(|w| w.len()).unwrap_or(0);
+        if dims == 0 || weights.iter().any(|w| w.len() != dims) {
+            return Err(PyValueError::new_err("weights must be rows of the same, non-zero, length"))
+        }
+        for (row, grad) in updates.iter().flatten() {
+            if *row >= weights.len() || grad.len() != dims {
+                return Err(PyValueError::new_err(format!(
+                    "the gradient of row {} has {} values; the table has {} rows of {}", row, grad.len(), weights.len(), dims)))
+            }
+        }
+        let store = EmbeddingStore::new(weights.len(), dims, EDist::Cosine);
+        for (row, w) in weights.iter().enumerate() {
+            store.get_embedding_mut_hogwild(row).copy_from_slice(w);
+        }
+        let optimizer = FeatureOptimizer::new(self.kind, dims, weights.len());
+        for (i, update) in updates.into_iter().enumerate() {
+            optimizer.update(&store, update.into_iter().collect(), alpha, (i + 1) as f32);
+        }
+        Ok((0..weights.len()).map(|row| store.get_embedding(row).to_vec()).collect())
+    }
+
     pub fn __repr__(&self) -> String {
         match self.kind {
             OptimizerKind::Adam => "Optimizer.adam()".into(),
-            OptimizerKind::AdamW(wd) => format!("Optimizer.adamw(weight_decay={})", wd.rate())
+            OptimizerKind::AdamW(wd) => format!("Optimizer.adamw(weight_decay={})", wd.rate()),
+            OptimizerKind::RowwiseAdam => "Optimizer.rowwise_adam()".into(),
+            OptimizerKind::RowwiseAdagrad => "Optimizer.rowwise_adagrad()".into()
         }
     }
+}
+
+/// Where the InfoNCE and listwise losses' negatives come from.
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct Negatives {
+    negatives: CoreNegatives
+}
+
+#[pymethods]
+impl Negatives {
+
+    ///    `n` random negatives per node, drawn as every loss's negatives are (by node type with
+    ///    negative_types).
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    n : Int
+    ///        At least 1.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    pub fn sampled(n: usize) -> PyResult<Self> {
+        Ok(Negatives { negatives: CoreNegatives::sampled(n)? })
+    }
+
+    ///    Every node of a pool of `size` nodes drawn afresh for each batch (uniformly over all
+    ///    nodes, or in equal shares per drawable type with negative_types), other than the node
+    ///    itself, nodes of a type it may not draw and the loss's own exclusions.  Far more
+    ///    negatives per node than sampling, at a matching cost on CPU.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    size : Int
+    ///        At least 1.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    pub fn pool(size: usize) -> PyResult<Self> {
+        Ok(Negatives { negatives: CoreNegatives::pool(size)? })
+    }
+
+    pub fn __repr__(&self) -> String {
+        negatives_repr(&self.negatives)
+    }
+}
+
+fn negatives_repr(negatives: &CoreNegatives) -> String {
+    match negatives {
+        CoreNegatives::Sampled(n) => format!("Negatives.sampled({})", n),
+        CoreNegatives::Pool(size) => format!("Negatives.pool({})", size)
+    }
+}
+
+/// How many of a node's PPR list entries a listwise loss scores each time the node is used.
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct ListSample {
+    sample: CoreListSample
+}
+
+#[pymethods]
+impl ListSample {
+
+    ///    `m` of the list's entries, drawn without replacement in proportion to their weights,
+    ///    kept in list order with their weights renormalised to sum to 1.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    m : Int
+    ///        At least 1, and no more than the lists' k.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    pub fn by_weight(m: usize) -> PyResult<Self> {
+        Ok(ListSample { sample: CoreListSample::by_weight(m)? })
+    }
+
+    ///    `m` of the list's entries, drawn uniformly without replacement, kept in list order
+    ///    with their weights renormalised to sum to 1.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    m : Int
+    ///        At least 1, and no more than the lists' k.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    pub fn uniform(m: usize) -> PyResult<Self> {
+        Ok(ListSample { sample: CoreListSample::uniform(m)? })
+    }
+
+    pub fn __repr__(&self) -> String {
+        list_sample_repr(&self.sample)
+    }
+}
+
+fn list_sample_repr(sample: &CoreListSample) -> String {
+    match sample {
+        CoreListSample::ByWeight(m) => format!("ListSample.by_weight({})", m),
+        CoreListSample::Uniform(m) => format!("ListSample.uniform({})", m)
+    }
+}
+
+/// The steps setting a walk length came from: a whole number of steps, or below 1 the
+/// probability of stopping after each step.
+fn steps_number(steps: Sample) -> Option<f32> {
+    match steps {
+        Sample::Fixed(n) => Some(n as f32),
+        Sample::Probability(p) => Some(p),
+        Sample::All => None
+    }
+}
+
+/// The personalised PageRank lists a listwise loss trains on: each node's top `k` other nodes
+/// by random walks with restart, as `ppr_lists` builds them.
+#[pyclass(from_py_object)]
+#[derive(Clone)]
+struct PprLists {
+    options: PprListOptions
+}
+
+#[pymethods]
+impl PprLists {
+
+    ///    Parameters
+    ///    ----------
+    ///    k : Int
+    ///        Length of each list.
+    ///
+    ///    walks : Int
+    ///        Walks per node.
+    ///
+    ///    steps : Float
+    ///        When steps ~ [0,1), the probability of stopping after each step.  When steps ~ [1,inf],
+    ///        a fixed walk length.
+    ///
+    ///    beta : Float - Optional
+    ///        Popularity discount: scores are divided by degree^beta.  Default is 0.8.
+    ///
+    ///    compression : Float - Optional
+    ///        Weights are score^compression, normalised.  Default is 1.
+    ///
+    ///    other_type_only : Bool - Optional
+    ///        Only list nodes whose type differs from the node's own.  Default is False.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[new]
+    #[pyo3(signature = (k, walks, steps, beta=None, compression=None, other_type_only=None))]
+    pub fn new(
+        k: usize,
+        walks: usize,
+        steps: f32,
+        beta: Option<f32>,
+        compression: Option<f32>,
+        other_type_only: Option<bool>
+    ) -> PyResult<Self> {
+        let steps = Sample::steps(steps)
+            .map_err(|_err| PyValueError::new_err("steps must be in (0, 1) or [1, inf)"))?;
+        let d = PprListOptions::new(k, walks, steps);
+        let options = PprListOptions {
+            beta: beta.unwrap_or(d.beta),
+            compression: compression.unwrap_or(d.compression),
+            other_type_only: other_type_only.unwrap_or(d.other_type_only),
+            ..d
+        };
+        options.validate()?;
+        Ok(PprLists { options })
+    }
+
+    pub fn __repr__(&self) -> String {
+        ppr_lists_repr(&self.options)
+    }
+}
+
+fn ppr_lists_repr(o: &PprListOptions) -> String {
+    format!("PprLists(k={}, walks={}, steps={}, beta={}, compression={}, other_type_only={})",
+            o.k, o.walks, steps_number(o.steps).unwrap_or(f32::NAN), o.beta, o.compression, py_bool(o.other_type_only))
+}
+
+fn py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+fn listwise_name(objective: ListObjective) -> &'static str {
+    match objective {
+        ListObjective::ListNet { .. } => "listnet",
+        ListObjective::ListMLE => "listmle",
+        ListObjective::ApproxNdcg => "approxndcg",
+        ListObjective::LambdaRank => "lambdarank"
+    }
+}
+
+fn listwise_loss(
+    objective: ListObjective,
+    temperature: f32,
+    lists: PprLists,
+    negatives: Negatives,
+    sample: Option<ListSample>
+) -> PyResult<EPLoss> {
+    Ok(EPLoss { loss: Loss::listwise(objective, temperature, negatives.negatives, lists.options, sample.map(|s| s.sample))? })
 }
 
 /// A python wrapper for the internal ADT used for defining losses
@@ -1194,12 +1481,530 @@ impl EPLoss {
         EPLoss { loss: Loss::ppr(gamma, negatives, restart_p) }
     }
     
-    /// Simple representation of the GraphBuilder
+    ///    InfoNCE: -log softmax of the node's similarity to its reconstruction among its
+    ///    similarities to the reconstruction and to its negatives, each divided by the
+    ///    temperature.  Similarity is cosine in Euclidean space and negative hyperbolic distance
+    ///    in the Poincaré ball.  A negative that is the node itself is left out.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float
+    ///        Finite and positive.  Smaller is sharper.
+    ///
+    ///    negatives : Negatives
+    ///        Negatives.sampled(n) or Negatives.pool(size).
+    ///
+    ///    mask_neighbours : Bool - Optional
+    ///        Also leave out negatives that are the node's own neighbours.  Default is False.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    #[pyo3(signature = (temperature, negatives, mask_neighbours=None))]
+    pub fn infonce(temperature: f32, negatives: Negatives, mask_neighbours: Option<bool>) -> PyResult<Self> {
+        Ok(EPLoss { loss: Loss::infonce(temperature, negatives.negatives, mask_neighbours.unwrap_or(false))? })
+    }
+
+    ///    ListNet over each node's personalised PageRank list.  The listwise losses have no
+    ///    reconstruction: a node's own embedding is scored against the embedding of each node
+    ///    on its list and of each negative, logit = similarity / temperature (cosine in
+    ///    Euclidean space, negative hyperbolic distance in the Poincaré ball).  A negative that
+    ///    is the node itself or on its list is left out; a node with an empty list contributes
+    ///    nothing.  The lists are built once, before training.
+    ///
+    ///    ListNet is the cross entropy between the list's weights and one softmax over the
+    ///    listed nodes and the negatives.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float
+    ///        Finite and positive.
+    ///
+    ///    lists : PprLists
+    ///        The lists to build.
+    ///
+    ///    negatives : Negatives
+    ///        Negatives.sampled(n) or Negatives.pool(size).
+    ///
+    ///    passive : Bool - Optional
+    ///        Skip listed nodes already predicted more likely than their weight.  Default is
+    ///        False.
+    ///
+    ///    sample : ListSample - Optional
+    ///        Score only a sample of each list's entries each time.  Default is the whole list.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    #[pyo3(signature = (temperature, lists, negatives, passive=None, sample=None))]
+    pub fn listnet(
+        temperature: f32,
+        lists: PprLists,
+        negatives: Negatives,
+        passive: Option<bool>,
+        sample: Option<ListSample>
+    ) -> PyResult<Self> {
+        listwise_loss(ListObjective::ListNet { passive: passive.unwrap_or(false) }, temperature, lists, negatives, sample)
+    }
+
+    ///    Top-k ListMLE over each node's personalised PageRank list (see listnet): the
+    ///    Plackett-Luce likelihood of the listed nodes coming first, in list order, with the
+    ///    negatives competing in every choice.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float
+    ///        Finite and positive.
+    ///
+    ///    lists : PprLists
+    ///        The lists to build.
+    ///
+    ///    negatives : Negatives
+    ///        Negatives.sampled(n) or Negatives.pool(size).
+    ///
+    ///    sample : ListSample - Optional
+    ///        Score only a sample of each list's entries each time.  Default is the whole list.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    #[pyo3(signature = (temperature, lists, negatives, sample=None))]
+    pub fn listmle(temperature: f32, lists: PprLists, negatives: Negatives, sample: Option<ListSample>) -> PyResult<Self> {
+        listwise_loss(ListObjective::ListMLE, temperature, lists, negatives, sample)
+    }
+
+    ///    ApproxNDCG (Qin, Liu and Li, 2010) over each node's personalised PageRank list (see
+    ///    listnet): one minus NDCG, with the list's weights as gains (2^w - 1) and each listed
+    ///    node's rank the smooth estimate 1 + sum_j sigmoid(logit_j - logit_i).  The temperature
+    ///    sets how closely that tracks the true rank.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float
+    ///        Finite and positive.
+    ///
+    ///    lists : PprLists
+    ///        The lists to build.
+    ///
+    ///    negatives : Negatives
+    ///        Negatives.sampled(n) or Negatives.pool(size).
+    ///
+    ///    sample : ListSample - Optional
+    ///        Score only a sample of each list's entries each time.  Default is the whole list.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    #[pyo3(signature = (temperature, lists, negatives, sample=None))]
+    pub fn approxndcg(temperature: f32, lists: PprLists, negatives: Negatives, sample: Option<ListSample>) -> PyResult<Self> {
+        listwise_loss(ListObjective::ApproxNdcg, temperature, lists, negatives, sample)
+    }
+
+    ///    LambdaRank (Burges et al., 2006), as the loss of Wang et al. (2018), over each node's
+    ///    personalised PageRank list (see listnet): a logistic loss,
+    ///    ln(1 + exp(logit_j - logit_i)), on every pair of a listed node i and a node j of lower
+    ///    gain, weighted by how much swapping the two at their current ranks would change NDCG,
+    ///    so pairs near the top of the ranking carry the most gradient.  Gains are 2^w - 1.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    temperature : Float
+    ///        Finite and positive.
+    ///
+    ///    lists : PprLists
+    ///        The lists to build.
+    ///
+    ///    negatives : Negatives
+    ///        Negatives.sampled(n) or Negatives.pool(size).
+    ///
+    ///    sample : ListSample - Optional
+    ///        Score only a sample of each list's entries each time.  Default is the whole list.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    #[pyo3(signature = (temperature, lists, negatives, sample=None))]
+    pub fn lambdarank(temperature: f32, lists: PprLists, negatives: Negatives, sample: Option<ListSample>) -> PyResult<Self> {
+        listwise_loss(ListObjective::LambdaRank, temperature, lists, negatives, sample)
+    }
+
+    ///    The loss of one node and its gradients, exactly as training computes them.  For
+    ///    checking the loss; the listwise losses use list_value_and_grads.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    reconstruction : List[Float]
+    ///        The node's pooled reconstruction, before the geometry's map.
+    ///
+    ///    node : List[Float]
+    ///        The node's own pooled embedding.
+    ///
+    ///    negatives : List[List[Float]]
+    ///        The pooled embedding of each negative.
+    ///
+    ///    geometry : String - Optional
+    ///        "euclidean" (default) or "poincare"; the vectors are mapped into it first.
+    ///
+    ///    curvature : Float - Optional
+    ///
+    ///    max_tangent_norm : Float - Optional
+    ///
+    ///    excluded : List[Bool] - Optional
+    ///        Negatives to leave out (InfoNCE's exclusions); their gradient is zero.
+    ///
+    ///    Returns
+    ///    -------
+    ///    (Float, List[Float], List[Float], List[List[Float]]) - Can throw exception
+    ///        The loss, and its gradients with respect to the reconstruction, the node and each
+    ///        negative.
+    ///
+    #[pyo3(signature = (reconstruction, node, negatives, geometry=None, curvature=None, max_tangent_norm=None, excluded=None))]
+    pub fn value_and_grads(
+        &self,
+        reconstruction: Vec<f32>,
+        node: Vec<f32>,
+        negatives: Vec<Vec<f32>>,
+        geometry: Option<String>,
+        curvature: Option<f32>,
+        max_tangent_norm: Option<f32>,
+        excluded: Option<Vec<bool>>
+    ) -> PyResult<(f32, Vec<f32>, Vec<f32>, Vec<Vec<f32>>)> {
+        let geometry = Geometry::new(geometry.as_deref().unwrap_or("euclidean"), curvature, max_tangent_norm)?;
+        Ok(self.loss.value_and_grads(&reconstruction, &node, &negatives, excluded.as_deref(), &geometry)?)
+    }
+
+    ///    A listwise loss's value for one node and its gradients, exactly as training computes
+    ///    them.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    node : List[Float]
+    ///        The node's own pooled embedding, before the geometry's map.
+    ///
+    ///    items : List[List[Float]]
+    ///        The pooled embeddings it is scored against: the listed nodes first, in list order,
+    ///        then the negatives.
+    ///
+    ///    weights : List[Float]
+    ///        Each item's list weight; 0 for the negatives.
+    ///
+    ///    geometry : String - Optional
+    ///        "euclidean" (default) or "poincare"; the vectors are mapped into it first.
+    ///
+    ///    curvature : Float - Optional
+    ///
+    ///    max_tangent_norm : Float - Optional
+    ///
+    ///    excluded : List[Bool] - Optional
+    ///        Items to leave out; their gradient is zero.
+    ///
+    ///    Returns
+    ///    -------
+    ///    (Float, List[Float], List[List[Float]]) - Can throw exception
+    ///        The loss, and its gradients with respect to the node and each item.
+    ///
+    #[pyo3(signature = (node, items, weights, geometry=None, curvature=None, max_tangent_norm=None, excluded=None))]
+    pub fn list_value_and_grads(
+        &self,
+        node: Vec<f32>,
+        items: Vec<Vec<f32>>,
+        weights: Vec<f32>,
+        geometry: Option<String>,
+        curvature: Option<f32>,
+        max_tangent_norm: Option<f32>,
+        excluded: Option<Vec<bool>>
+    ) -> PyResult<(f32, Vec<f32>, Vec<Vec<f32>>)> {
+        let Loss::Listwise(listwise) = &self.loss else {
+            return Err(PyValueError::new_err("list_value_and_grads needs a listwise loss; use value_and_grads"))
+        };
+        let geometry = Geometry::new(geometry.as_deref().unwrap_or("euclidean"), curvature, max_tangent_norm)?;
+        Ok(listwise.value_and_grads(&node, &items, &weights, excluded.as_deref(), &geometry)?)
+    }
+
+    /// Simple representation of the loss
     pub fn __repr__(&self) -> String {
-        format!("EPLoss<{:?}>", self.loss)
+        match &self.loss {
+            Loss::InfoNCE(l) => format!("EPLoss.infonce(temperature={}, negatives={}, mask_neighbours={})",
+                l.temperature().value(), negatives_repr(&l.negatives()), py_bool(l.mask_neighbours())),
+            Loss::Listwise(l) => {
+                let passive = match l.objective() {
+                    ListObjective::ListNet { passive } => format!(", passive={}", py_bool(passive)),
+                    _ => String::new()
+                };
+                format!("EPLoss.{}(temperature={}, lists={}, negatives={}{}, sample={})",
+                    listwise_name(l.objective()), l.temperature().value(), ppr_lists_repr(l.lists()),
+                    negatives_repr(&l.negatives()), passive,
+                    l.sample().map(|s| list_sample_repr(&s)).unwrap_or_else(|| "None".into()))
+            },
+            loss => format!("EPLoss<{:?}>", loss)
+        }
     }
 
 }
+
+/// A float32 as the shortest float that reads back to it, so settings print as they were given.
+fn short(v: f32) -> f64 {
+    v.to_string().parse().unwrap_or(v as f64)
+}
+
+/// A settings dict being read: its keys are checked against the ones allowed when it is opened,
+/// and a missing key or None reads as None.
+struct Fields<'a, 'py> {
+    dict: &'a Bound<'py, PyDict>,
+    what: String
+}
+
+macro_rules! field_getter {
+    ($name:ident, $t:ty, $expected:expr) => {
+        fn $name(&self, key: &str) -> PyResult<Option<$t>> {
+            match self.dict.get_item(key)? {
+                Some(v) if !v.is_none() => v.extract::<$t>().map(Some).map_err(|_| PyValueError::new_err(
+                    format!("{}: {:?} must be {}", self.what, key, $expected))),
+                _ => Ok(None)
+            }
+        }
+    }
+}
+
+impl <'a, 'py> Fields<'a, 'py> {
+    fn open(dict: &'a Bound<'py, PyDict>, what: &str, allowed: &[&str]) -> PyResult<Self> {
+        for key in dict.keys().iter() {
+            let name = key.extract::<String>().map_err(|_| PyValueError::new_err(
+                format!("{}: keys must be strings", what)))?;
+            if !allowed.contains(&name.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "{}: unknown key {:?}; expected one of {}", what, name, allowed.join(", "))))
+            }
+        }
+        Ok(Fields { dict, what: what.to_string() })
+    }
+
+    /// A typed value: a dict whose "type" picks the variant.  Returns the tag and the dict.
+    fn typed(&self, key: &str) -> PyResult<Option<(String, Bound<'py, PyDict>)>> {
+        match self.dict.get_item(key)? {
+            Some(v) if !v.is_none() => {
+                let dict = v.cast_into::<PyDict>().map_err(|_| PyValueError::new_err(
+                    format!("{}: {:?} must be a dict with a \"type\"", self.what, key)))?;
+                let tag = match dict.get_item("type")? {
+                    Some(t) => t.extract::<String>().map_err(|_| PyValueError::new_err(
+                        format!("{}: the \"type\" of {:?} must be a string", self.what, key)))?,
+                    None => return Err(PyValueError::new_err(format!("{}: {:?} has no \"type\"", self.what, key)))
+                };
+                Ok(Some((tag, dict)))
+            },
+            _ => Ok(None)
+        }
+    }
+
+    fn required<T>(&self, key: &str, value: Option<T>) -> PyResult<T> {
+        value.ok_or_else(|| PyValueError::new_err(format!("{}: {:?} is missing", self.what, key)))
+    }
+
+    field_getter!(float, f32, "a number");
+    field_getter!(int, usize, "a non-negative integer");
+    field_getter!(seed, u64, "a non-negative integer");
+    field_getter!(boolean, bool, "a bool");
+    field_getter!(string, String, "a string");
+}
+
+fn unknown_type(what: &str, tag: &str, known: &[&str]) -> PyErr {
+    PyValueError::new_err(format!("{}: unknown type {:?}; expected one of {}", what, tag, known.join(", ")))
+}
+
+fn negatives_settings<'py>(py: Python<'py>, negatives: &CoreNegatives) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match negatives {
+        CoreNegatives::Sampled(n) => { d.set_item("type", "sampled")?; d.set_item("n", n.get())?; },
+        CoreNegatives::Pool(size) => { d.set_item("type", "pool")?; d.set_item("size", size.get())?; }
+    }
+    Ok(d)
+}
+
+fn negatives_from_settings(fields: &Fields) -> PyResult<Negatives> {
+    let (tag, dict) = fields.required("negatives", fields.typed("negatives")?)?;
+    match tag.as_str() {
+        "sampled" => {
+            let f = Fields::open(&dict, "negatives", &["type", "n"])?;
+            Negatives::sampled(f.required("n", f.int("n")?)?)
+        },
+        "pool" => {
+            let f = Fields::open(&dict, "negatives", &["type", "size"])?;
+            Negatives::pool(f.required("size", f.int("size")?)?)
+        },
+        other => Err(unknown_type("negatives", other, &["sampled", "pool"]))
+    }
+}
+
+fn loss_settings<'py>(py: Python<'py>, loss: &Loss) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let simple = |name: &str, key: &str, value: f32, negatives: usize| -> PyResult<()> {
+        d.set_item("type", name)?;
+        d.set_item(key, short(value))?;
+        d.set_item("negatives", negatives)
+    };
+    match loss {
+        Loss::MarginLoss(gamma, n) => simple("margin", "gamma", *gamma, *n)?,
+        Loss::StarSpace(gamma, n) => simple("starspace", "gamma", *gamma, *n)?,
+        Loss::RankLoss(tau, n) => simple("rank", "tau", *tau, *n)?,
+        Loss::RankSpace(tau, n) => simple("rankspace", "tau", *tau, *n)?,
+        Loss::Contrastive(positive, negative, n) => {
+            d.set_item("type", "contrastive")?;
+            d.set_item("positive_margin", short(*positive))?;
+            d.set_item("negative_margin", short(*negative))?;
+            d.set_item("negatives", *n)?;
+        },
+        Loss::PPR(gamma, n, restart_p) => {
+            simple("ppr", "gamma", *gamma, *n)?;
+            d.set_item("restart_p", short(*restart_p))?;
+        },
+        Loss::InfoNCE(l) => {
+            d.set_item("type", "infonce")?;
+            d.set_item("temperature", short(l.temperature().value()))?;
+            d.set_item("negatives", negatives_settings(py, &l.negatives())?)?;
+            d.set_item("mask_neighbours", l.mask_neighbours())?;
+        },
+        Loss::Listwise(l) => {
+            d.set_item("type", listwise_name(l.objective()))?;
+            d.set_item("temperature", short(l.temperature().value()))?;
+            let o = l.lists();
+            let lists = PyDict::new(py);
+            lists.set_item("k", o.k)?;
+            lists.set_item("walks", o.walks)?;
+            match o.steps {
+                Sample::Fixed(n) => lists.set_item("steps", n)?,
+                Sample::Probability(p) => lists.set_item("steps", short(p))?,
+                Sample::All => lists.set_item("steps", py.None())?
+            }
+            lists.set_item("beta", short(o.beta))?;
+            lists.set_item("compression", short(o.compression))?;
+            lists.set_item("other_type_only", o.other_type_only)?;
+            d.set_item("lists", lists)?;
+            d.set_item("negatives", negatives_settings(py, &l.negatives())?)?;
+            match l.sample() {
+                None => d.set_item("sample", py.None())?,
+                Some(sample) => {
+                    let s = PyDict::new(py);
+                    s.set_item("type", match sample {
+                        CoreListSample::ByWeight(_) => "by_weight",
+                        CoreListSample::Uniform(_) => "uniform"
+                    })?;
+                    s.set_item("m", sample.count())?;
+                    d.set_item("sample", s)?;
+                }
+            }
+            if let ListObjective::ListNet { passive } = l.objective() {
+                d.set_item("passive", passive)?;
+            }
+        }
+    }
+    Ok(d)
+}
+
+const LOSS_TYPES: [&str; 11] = ["margin", "contrastive", "starspace", "rank", "rankspace", "ppr", "infonce",
+                                "listnet", "listmle", "approxndcg", "lambdarank"];
+
+fn loss_from_settings(tag: &str, dict: &Bound<'_, PyDict>) -> PyResult<EPLoss> {
+    let open = |allowed: &[&str]| Fields::open(dict, "loss", allowed);
+    match tag {
+        "margin" | "starspace" => {
+            let f = open(&["type", "gamma", "negatives"])?;
+            let gamma = f.required("gamma", f.float("gamma")?)?;
+            let negatives = f.int("negatives")?.unwrap_or(1);
+            Ok(if tag == "margin" { EPLoss::margin(gamma, Some(negatives)) } else { EPLoss::starspace(gamma, negatives) })
+        },
+        "rank" | "rankspace" => {
+            let f = open(&["type", "tau", "negatives"])?;
+            let tau = f.required("tau", f.float("tau")?)?;
+            let negatives = f.int("negatives")?.unwrap_or(1);
+            Ok(if tag == "rank" { EPLoss::rank(tau, negatives) } else { EPLoss::rankspace(tau, negatives) })
+        },
+        "contrastive" => {
+            let f = open(&["type", "positive_margin", "negative_margin", "negatives"])?;
+            Ok(EPLoss::contrastive(f.required("positive_margin", f.float("positive_margin")?)?,
+                                   f.required("negative_margin", f.float("negative_margin")?)?,
+                                   f.int("negatives")?.unwrap_or(1)))
+        },
+        "ppr" => {
+            let f = open(&["type", "gamma", "negatives", "restart_p"])?;
+            Ok(EPLoss::ppr(f.required("gamma", f.float("gamma")?)?, f.int("negatives")?.unwrap_or(1),
+                           f.required("restart_p", f.float("restart_p")?)?))
+        },
+        "infonce" => {
+            let f = open(&["type", "temperature", "negatives", "mask_neighbours"])?;
+            EPLoss::infonce(f.required("temperature", f.float("temperature")?)?, negatives_from_settings(&f)?,
+                            f.boolean("mask_neighbours")?)
+        },
+        "listnet" | "listmle" | "approxndcg" | "lambdarank" => {
+            let f = if tag == "listnet" {
+                open(&["type", "temperature", "lists", "negatives", "sample", "passive"])?
+            } else {
+                open(&["type", "temperature", "lists", "negatives", "sample"])?
+            };
+            let temperature = f.required("temperature", f.float("temperature")?)?;
+            let lists = match f.dict.get_item("lists")? {
+                Some(v) if !v.is_none() => {
+                    let dict = v.cast_into::<PyDict>().map_err(|_| PyValueError::new_err("loss: \"lists\" must be a dict"))?;
+                    let l = Fields::open(&dict, "lists", &["k", "walks", "steps", "beta", "compression", "other_type_only"])?;
+                    PprLists::new(l.required("k", l.int("k")?)?, l.required("walks", l.int("walks")?)?,
+                                  l.required("steps", l.float("steps")?)?, l.float("beta")?, l.float("compression")?,
+                                  l.boolean("other_type_only")?)?
+                },
+                _ => return Err(PyValueError::new_err("loss: \"lists\" is missing"))
+            };
+            let negatives = negatives_from_settings(&f)?;
+            let sample = match f.typed("sample")? {
+                None => None,
+                Some((kind, dict)) => {
+                    let s = Fields::open(&dict, "sample", &["type", "m"])?;
+                    let m = s.required("m", s.int("m")?)?;
+                    Some(match kind.as_str() {
+                        "by_weight" => ListSample::by_weight(m)?,
+                        "uniform" => ListSample::uniform(m)?,
+                        other => return Err(unknown_type("sample", other, &["by_weight", "uniform"]))
+                    })
+                }
+            };
+            match tag {
+                "listnet" => EPLoss::listnet(temperature, lists, negatives, f.boolean("passive")?, sample),
+                "listmle" => EPLoss::listmle(temperature, lists, negatives, sample),
+                "approxndcg" => EPLoss::approxndcg(temperature, lists, negatives, sample),
+                _ => EPLoss::lambdarank(temperature, lists, negatives, sample)
+            }
+        },
+        other => Err(unknown_type("loss", other, &LOSS_TYPES))
+    }
+}
+
+/// The model settings an EmbeddingPropagator was built with, kept as given for `settings()`.
+#[derive(Clone, Copy)]
+struct ModelSettings {
+    max_nodes: Sample,
+    max_features: Sample,
+    weighted_neighbor_sampling: bool,
+    weighted_neighbor_averaging: bool,
+    attention_heads: Option<usize>,
+    embedding_dropout: Dropout,
+    attention_dropout: Dropout
+}
+
+/// The keys of an EmbeddingPropagator's settings: its constructor's keywords, without the
+/// progress indicator.
+const SETTINGS_KEYS: [&str; 28] = [
+    "alpha", "loss", "batch_size", "dims", "passes", "seed", "max_nodes", "weighted_neighbor_sampling",
+    "weighted_neighbor_averaging", "max_features", "loss_weighting", "valid_pct", "hard_negatives",
+    "nearest_negatives", "negative_pool", "negative_types", "attention_heads", "dense_alpha", "noise",
+    "optimizer", "lr_schedule", "init", "update_frequency", "geometry", "curvature", "max_tangent_norm",
+    "embedding_dropout", "attention_dropout"];
 
 /// A wrapper for model types
 
@@ -1207,7 +2012,8 @@ impl EPLoss {
 #[pyclass]
 struct EmbeddingPropagator {
     ep: EmbeddingPropagation,
-    model: FeatureModel
+    model: FeatureModel,
+    model_settings: ModelSettings
 }
 
 #[pymethods]
@@ -1222,7 +2028,9 @@ impl EmbeddingPropagator {
     ///    
     ///    loss : EPLoss - Optional
     ///        Loss function to use.  This defines both the distance function as well as the loss
-    ///        function.  Default is Margin(1, 1).
+    ///        function.  Default is Margin(1, 1).  One of EPLoss.margin, contrastive,
+    ///        starspace, rank, rankspace, ppr, infonce, or the listwise losses over personalised
+    ///        PageRank lists: listnet, listmle, approxndcg, lambdarank.
     ///    
     ///    batch_size : Int - Optional
     ///        Batch size to use.  Higher batch sizes are slower and have fewer update steps but
@@ -1338,13 +2146,40 @@ impl EmbeddingPropagator {
     ///
     ///        Default is "batch".
     ///
+    ///    geometry : String - Optional
+    ///        The space node embeddings live in: "euclidean", or "poincare", where pooled vectors
+    ///        are mapped into the Poincaré ball and compared by hyperbolic distance.
+    ///
+    ///        Default is "euclidean".
+    ///
+    ///    curvature : Float - Optional
+    ///        The Poincaré ball's curvature magnitude.  Default is 1.
+    ///
+    ///    max_tangent_norm : Float - Optional
+    ///        Poincaré: clips pooled vectors to this norm before the map.  Default is None.
+    ///
+    ///    embedding_dropout : Float - Optional
+    ///        In training, drops each coordinate of a feature's embedding with this probability
+    ///        (scaling the rest by 1 / (1 - p)) before it is pooled, with a fresh mask for every
+    ///        occurrence of the feature.  With attention, only where the embedding enters the
+    ///        mean; the projections read it whole.  The validation loss runs without dropout.
+    ///        In [0, 1).
+    ///
+    ///        Default is 0.
+    ///
+    ///    attention_dropout : Float - Optional
+    ///        Attention models only: in training, drops each coordinate of the attention term
+    ///        with this probability before it is added to the features' mean.  In [0, 1).
+    ///
+    ///        Default is 0.
+    ///
     ///    Returns
     ///    -------
     ///    Self
-    ///        
-    ///    
+    ///
+    ///
     #[new]
-    #[pyo3(signature = (alpha=None, loss=None, batch_size=None, dims=None, passes=None, seed=None, max_nodes=None, weighted_neighbor_sampling=None, weighted_neighbor_averaging=None, max_features=None, loss_weighting=None, valid_pct=None, hard_negatives=None, nearest_negatives=None, negative_pool=None, negative_types=None, indicator=None, attention_heads=None, dense_alpha=None, noise=None, optimizer=None, lr_schedule=None, init=None, update_frequency=None, geometry=None, curvature=None, max_tangent_norm=None))]
+    #[pyo3(signature = (alpha=None, loss=None, batch_size=None, dims=None, passes=None, seed=None, max_nodes=None, weighted_neighbor_sampling=None, weighted_neighbor_averaging=None, max_features=None, loss_weighting=None, valid_pct=None, hard_negatives=None, nearest_negatives=None, negative_pool=None, negative_types=None, indicator=None, attention_heads=None, dense_alpha=None, noise=None, optimizer=None, lr_schedule=None, init=None, update_frequency=None, geometry=None, curvature=None, max_tangent_norm=None, embedding_dropout=None, attention_dropout=None))]
     pub fn new(
         // Learning rate
         alpha: Option<f32>, 
@@ -1424,7 +2259,13 @@ impl EmbeddingPropagator {
         curvature: Option<f32>,
 
         // Poincaré: clip pooled tangent vectors to this norm before the map
-        max_tangent_norm: Option<f32>
+        max_tangent_norm: Option<f32>,
+
+        // Training-only dropout on feature embeddings before pooling
+        embedding_dropout: Option<f32>,
+
+        // Training-only dropout on attention's added term
+        attention_dropout: Option<f32>
     ) -> PyResult<Self> {
         let d = EmbeddingPropagation::default();
         let lr_schedule = lr_schedule.map(|v| v.parse()).transpose()?.unwrap_or(d.lr_schedule);
@@ -1474,9 +2315,171 @@ impl EmbeddingPropagator {
             .unwrap_or(Ok(Sample::All))
             .map_err(|_err| PyValueError::new_err("max_nodes must be either None, or (0, N)"))?;
 
-        let model = FeatureModel::new(attention_heads, max_features, max_nodes, wns, wna)?;
+        let model_settings = ModelSettings {
+            max_nodes, max_features, weighted_neighbor_sampling: wns, weighted_neighbor_averaging: wna,
+            attention_heads,
+            embedding_dropout: Dropout::new(embedding_dropout.unwrap_or(0.))?,
+            attention_dropout: Dropout::new(attention_dropout.unwrap_or(0.))?
+        };
+        let model = FeatureModel::new(attention_heads, max_features, max_nodes, wns, wna)?
+            .with_dropout(model_settings.embedding_dropout, model_settings.attention_dropout)?;
 
-        Ok(EmbeddingPropagator{ ep, model })
+        Ok(EmbeddingPropagator{ ep, model, model_settings })
+    }
+
+    ///    The settings the propagator was built with, as plain values: a dict keyed by the
+    ///    constructor's keywords (without `indicator`), which `from_settings` reads back and
+    ///    which can be written as JSON.  The loss, optimizer and loss weighting are dicts with a
+    ///    "type", e.g. {"type": "starspace", "gamma": 0.5, "negatives": 5}.
+    ///
+    ///    Returns
+    ///    -------
+    ///    Dict
+    ///
+    pub fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (ep, m) = (&self.ep, &self.model_settings);
+        let d = PyDict::new(py);
+        let sample = |key: &str, s: Sample| match s {
+            Sample::All => d.set_item(key, py.None()),
+            Sample::Fixed(n) => d.set_item(key, n),
+            Sample::Probability(p) => d.set_item(key, short(p))
+        };
+        d.set_item("alpha", short(ep.alpha))?;
+        d.set_item("loss", loss_settings(py, &ep.loss)?)?;
+        d.set_item("batch_size", ep.batch_size)?;
+        d.set_item("dims", ep.d_model)?;
+        d.set_item("passes", ep.passes)?;
+        d.set_item("seed", ep.seed)?;
+        sample("max_nodes", m.max_nodes)?;
+        d.set_item("weighted_neighbor_sampling", m.weighted_neighbor_sampling)?;
+        d.set_item("weighted_neighbor_averaging", m.weighted_neighbor_averaging)?;
+        sample("max_features", m.max_features)?;
+        match ep.loss_weighting {
+            EPLW::None => d.set_item("loss_weighting", py.None())?,
+            EPLW::DegreeLog => {
+                let w = PyDict::new(py);
+                w.set_item("type", "log")?;
+                d.set_item("loss_weighting", w)?;
+            },
+            EPLW::DegreeExponential(weight) => {
+                let w = PyDict::new(py);
+                w.set_item("type", "exponential")?;
+                w.set_item("weight", short(weight))?;
+                d.set_item("loss_weighting", w)?;
+            }
+        }
+        d.set_item("valid_pct", short(ep.valid_pct))?;
+        let (walks, nearest) = match ep.hard_negatives {
+            HardNegatives::None => (0, None),
+            HardNegatives::RandomWalk(n) => (n, None),
+            HardNegatives::Nearest(n) => (0, Some(n))
+        };
+        d.set_item("hard_negatives", walks)?;
+        d.set_item("nearest_negatives", nearest.map(|n| n.k()))?;
+        d.set_item("negative_pool", nearest.map(|n| n.pool()))?;
+        d.set_item("negative_types", ep.negative_types.as_ref().map(|t| t.to_string()))?;
+        d.set_item("attention_heads", m.attention_heads)?;
+        d.set_item("dense_alpha", short(ep.dense_alpha))?;
+        d.set_item("noise", short(ep.noise))?;
+        let optimizer = PyDict::new(py);
+        match ep.optimizer {
+            OptimizerKind::Adam => optimizer.set_item("type", "adam")?,
+            OptimizerKind::AdamW(wd) => {
+                optimizer.set_item("type", "adamw")?;
+                optimizer.set_item("weight_decay", short(wd.rate()))?;
+            },
+            OptimizerKind::RowwiseAdam => optimizer.set_item("type", "rowwise_adam")?,
+            OptimizerKind::RowwiseAdagrad => optimizer.set_item("type", "rowwise_adagrad")?
+        }
+        d.set_item("optimizer", optimizer)?;
+        d.set_item("lr_schedule", match ep.lr_schedule {
+            LearningRateSchedule::CosineWarmup => "cosine",
+            LearningRateSchedule::Constant => "constant"
+        })?;
+        d.set_item("init", match ep.init {
+            EmbeddingInit::UnitNorm => "unit",
+            EmbeddingInit::GlorotUniform => "glorot"
+        })?;
+        d.set_item("update_frequency", match ep.update_frequency {
+            UpdateFrequency::Batch => "batch",
+            UpdateFrequency::Epoch => "epoch"
+        })?;
+        d.set_item("geometry", ep.geometry.name())?;
+        let ball = match ep.geometry {
+            Geometry::Euclidean => None,
+            Geometry::Poincare(ball) => Some(ball)
+        };
+        d.set_item("curvature", ball.map(|b| short(b.curvature().value())))?;
+        d.set_item("max_tangent_norm", ball.and_then(|b| b.max_tangent_norm()).map(short))?;
+        d.set_item("embedding_dropout", short(m.embedding_dropout.rate()))?;
+        d.set_item("attention_dropout", short(m.attention_dropout.rate()))?;
+        Ok(d)
+    }
+
+    ///    Builds a propagator from a `settings()` dict.  Keys left out take the constructor's
+    ///    defaults; unknown keys and unknown "type"s are errors.
+    ///
+    ///    Parameters
+    ///    ----------
+    ///    settings : Dict
+    ///        As `settings()` returns.
+    ///
+    ///    indicator : Bool - Optional
+    ///        Shows a progress bar.  Default is True
+    ///
+    ///    Returns
+    ///    -------
+    ///    Self - Can throw exception
+    ///
+    #[staticmethod]
+    #[pyo3(signature = (settings, indicator=None))]
+    pub fn from_settings(settings: &Bound<'_, PyDict>, indicator: Option<bool>) -> PyResult<Self> {
+        let f = Fields::open(settings, "settings", &SETTINGS_KEYS)?;
+        let loss = match f.typed("loss")? {
+            Some((tag, dict)) => Some(loss_from_settings(&tag, &dict)?),
+            None => None
+        };
+        let loss_weighting = match f.typed("loss_weighting")? {
+            None => None,
+            Some((tag, dict)) => Some(match tag.as_str() {
+                "log" => {
+                    Fields::open(&dict, "loss_weighting", &["type"])?;
+                    LossWeighting::Log()
+                },
+                "exponential" => {
+                    let w = Fields::open(&dict, "loss_weighting", &["type", "weight"])?;
+                    LossWeighting::Exponential(w.required("weight", w.float("weight")?)?)
+                },
+                other => return Err(unknown_type("loss_weighting", other, &["log", "exponential"]))
+            })
+        };
+        let optimizer = match f.typed("optimizer")? {
+            None => None,
+            Some((tag, dict)) => Some(match tag.as_str() {
+                "adamw" => {
+                    let o = Fields::open(&dict, "optimizer", &["type", "weight_decay"])?;
+                    OptimizerSpec::adamw(o.float("weight_decay")?)?
+                },
+                "adam" | "rowwise_adam" | "rowwise_adagrad" => {
+                    Fields::open(&dict, "optimizer", &["type"])?;
+                    match tag.as_str() {
+                        "adam" => OptimizerSpec::adam(),
+                        "rowwise_adam" => OptimizerSpec::rowwise_adam(),
+                        _ => OptimizerSpec::rowwise_adagrad()
+                    }
+                },
+                other => return Err(unknown_type("optimizer", other, &["adam", "adamw", "rowwise_adam", "rowwise_adagrad"]))
+            })
+        };
+        EmbeddingPropagator::new(
+            f.float("alpha")?, loss, f.int("batch_size")?, f.int("dims")?, f.int("passes")?, f.seed("seed")?,
+            f.float("max_nodes")?, f.boolean("weighted_neighbor_sampling")?, f.boolean("weighted_neighbor_averaging")?,
+            f.float("max_features")?, loss_weighting, f.float("valid_pct")?, f.int("hard_negatives")?,
+            f.int("nearest_negatives")?, f.int("negative_pool")?, f.string("negative_types")?, indicator,
+            f.int("attention_heads")?, f.float("dense_alpha")?, f.float("noise")?, optimizer,
+            f.string("lr_schedule")?, f.string("init")?, f.string("update_frequency")?, f.string("geometry")?,
+            f.float("curvature")?, f.float("max_tangent_norm")?, f.float("embedding_dropout")?,
+            f.float("attention_dropout")?)
     }
 
     ///    Learns the features from a given graph
@@ -2903,77 +3906,6 @@ impl NeighborhoodSampler {
     }
 }
 
-/// The listwise loss PprRankLearner trains with.
-#[pyclass(from_py_object)]
-#[derive(Clone)]
-struct PprRankLoss {
-    loss: PprLoss
-}
-
-#[pymethods]
-impl PprRankLoss {
-    ///    ListNet: cross entropy between each node's PPR list, as a distribution, and a softmax
-    ///    over its dot products with the listed nodes and the negatives.
-    ///
-    ///    Parameters
-    ///    ----------
-    ///    passive : Bool - Optional
-    ///        Skip positives already predicted at least as likely as their PPR weight.  Default
-    ///        is True.
-    #[staticmethod]
-    #[pyo3(signature = (passive=None))]
-    pub fn listnet(passive: Option<bool>) -> Self {
-        PprRankLoss { loss: PprLoss::ListNet { passive: passive.unwrap_or(true), weight_decay: 0f32 } }
-    }
-
-    ///    Top-k ListMLE: the Plackett-Luce likelihood of the listed nodes coming first, in PPR
-    ///    order, ahead of the negatives.
-    #[staticmethod]
-    pub fn listmle() -> Self {
-        PprRankLoss { loss: PprLoss::ListMLE { weight_decay: 0f32 } }
-    }
-
-    ///    ApproxNDCG (Qin, Liu and Li, 2010): one minus NDCG over the list, with each node's rank
-    ///    replaced by the smooth estimate 1 + sum_j sigmoid((s_j - s_i) / temperature).
-    ///
-    ///    Parameters
-    ///    ----------
-    ///    temperature : Float - Optional
-    ///        Lower tracks the true rank more closely but has sharper gradients.  Default is 0.1.
-    #[staticmethod]
-    #[pyo3(signature = (temperature=None))]
-    pub fn approxndcg(temperature: Option<f32>) -> PyResult<Self> {
-        Ok(PprRankLoss { loss: PprLoss::approx_ndcg(
-            temperature.unwrap_or(PprLoss::DEFAULT_APPROX_NDCG_TEMPERATURE), 0f32)? })
-    }
-
-    ///    LambdaRank (Burges et al., 2006), as the loss of Wang et al. (2018): a logistic loss,
-    ///    ln(1 + exp((s_j - s_i) / temperature)), on every pair of a listed node and a node of
-    ///    lower gain, weighted by how much swapping the two at their current ranks would change
-    ///    NDCG.
-    ///
-    ///    Parameters
-    ///    ----------
-    ///    temperature : Float - Optional
-    ///        Lower makes the pairwise loss sharper.  Default is 1.
-    #[staticmethod]
-    #[pyo3(signature = (temperature=None))]
-    pub fn lambdarank(temperature: Option<f32>) -> PyResult<Self> {
-        Ok(PprRankLoss { loss: PprLoss::lambda_rank(
-            temperature.unwrap_or(PprLoss::DEFAULT_LAMBDA_RANK_TEMPERATURE), 0f32)? })
-    }
-
-    pub fn __repr__(&self) -> String {
-        match self.loss {
-            PprLoss::ListNet { passive, .. } => format!("PprRankLoss.listnet(passive={})", if passive { "True" } else { "False" }),
-            PprLoss::ListMLE { .. } => "PprRankLoss.listmle()".to_string(),
-            PprLoss::ApproxNdcg { temperature, .. } => format!("PprRankLoss.approxndcg(temperature={})", temperature),
-            PprLoss::LambdaRank { temperature, .. } => format!("PprRankLoss.lambdarank(temperature={})", temperature)
-        }
-    }
-}
-
-/// Wraps the NeighborhoodAligner algorithm.
 #[pyclass]
 struct NeighborhoodAligner {
     aligner: NA<AnyNeighbors>
@@ -3636,222 +4568,6 @@ impl PolicyEvaluation {
     }
 }
 
-
-/// 
-#[pyclass]
-#[derive(Clone,Debug)]
-struct PprRankLearner {
-    /// The learner; each learn_features call sets its indicator and seed.
-    ppr_rank: PprRank
-}
-
-#[pymethods]
-impl PprRankLearner {
-
-    ///    Createsa a PPR Rank Learner.  PPR Rank Learner optimizes similarities based on a nodes
-    ///    local neighborhood:
-    ///
-    ///    1. For each node, compute their top K local neighborhood based on sampling, including
-    ///       relative weight.
-    ///    2. During optimization, sample N negatives
-    ///    3. Optimize a listwise lost which pushes the local neighborhood higher than the randomly
-    ///       sampled negatives.
-    ///
-    ///    This has some interesting dynamics.  Unlike EmbeddingPropagation, this captures
-    ///    neighborhoods and local clusters instead of just immediate neighbors; this allows the
-    ///    algorithm to better bias toward local topologies rather than basic connections.
-    ///    It also is able to use ranking listwise metrics for optimization since the PPR estimate
-    ///    gives an ordering to nodes.
-    ///    
-    ///    Parameters
-    ///    ----------
-    ///    alpha : Float
-    ///        Learning Rate
-    ///    
-    ///    batch_size : Int
-    ///        Batch size
-    ///    
-    ///    dims : Int
-    ///        Dimension of the feature and eventual node embeddings.
-    ///    
-    ///    passes : Int
-    ///        Number of passes to use
-    ///    
-    ///    steps : Float
-    ///        Restart probability.  When steps ~ [0,1), it results in a restart probability.  When
-    ///        steps ~ [1,inf], it is treated as a fixed length walk.
-    ///    
-    ///    walks : Int
-    ///        Number of samples to collect.
-    ///    
-    ///    k : Int
-    ///        Top K nearest neighbors according to PPR estimates.
-    ///    
-    ///    negatives : Int
-    ///        Number of random negatives to use.
-    ///    
-    ///    loss : PprRankLoss - Optional
-    ///        PprRankLoss.listnet() (default), .listmle(), .approxndcg() or .lambdarank().
-    ///    
-    ///    compression : Float - Optional
-    ///        This will either accentuate or depress the PPR scores for the local neighborhood.
-    ///        Higher compressions will accentuate, lower compressions will depress.
-    ///    
-    ///    beta : Float - Optional
-    ///        Determines how much to bias toward community structure versus rarer nodes.
-    ///
-    ///        Default is 0.8
-    ///    
-    ///    num_features : f32- Optional
-    ///        How many features to use to construct nodes.  If provided, will randomly sample
-    ///        features each construction.
-    ///
-    ///        Default is all
-    ///    
-    ///    weight_decay : Float - Optional
-    ///        If provided, applies weight decar to feature embeddings.
-    ///
-    ///        Default is 0.
-    ///    
-    ///    valid_pct : Float - Optional
-    ///        If provided, uses a subset of the graph for validation.
-    ///    
-    ///    optimizer : Optimizer - Optional
-    ///        Optimizer for the feature embeddings, e.g. Optimizer.adamw(0.01).  Unrelated to
-    ///        `weight_decay` above, which adds a penalty term to the loss.
-    ///
-    ///        Default is Optimizer.adam().
-    ///    
-    ///    Returns
-    ///    -------
-    ///    Self - Can throw exception
-    ///        
-    ///    
-    #[new]
-    #[pyo3(signature = (alpha, batch_size, dims, passes, steps, walks, k, negatives, loss=None, compression=None, beta=None, num_features=None, weight_decay=None, valid_pct=None, optimizer=None))]
-    fn new(
-         // Learning rate
-        alpha: f32, 
- 
-        // Batch size 
-        batch_size: usize, 
-
-        // Node embedding size
-        dims: usize,
-
-        // Number of passes to run
-        passes: usize,
-
-        // Number of steps to take
-        steps: f32,
-
-        // Number of walks per node
-        walks: usize,
-
-        // Number of neighbors to extract from random walk
-        k: usize,
-
-        // Number of  negatives, produced from random walks.  The quality of these deeply
-        // depend on the quality of the graph
-        negatives: usize,
-
-        // Loss to use
-        loss: Option<PprRankLoss>,
-
-        // The PPR scores are either accentuated or depressed by the compression factor
-        compression: Option<f32>,
-        
-        // How much to benefit rarer/popular items
-        beta: Option<f32>,
-
-        num_features: Option<f32>,
-
-        weight_decay: Option<f32>, 
-
-        // Percentage of nodes to use for validation
-        valid_pct: Option<f32>,
-
-        // Optimizer for the feature embeddings
-        optimizer: Option<OptimizerSpec>,
-
-    ) -> PyResult<Self> {
-
-        let steps = Sample::steps(steps)
-            .map_err(|_| PyValueError::new_err("Steps must be between [0, inf)"))?;
-        let num_features = num_features
-            .map(|mf| Sample::new(mf))
-            .unwrap_or(Ok(Sample::All))
-            .map_err(|_err| PyValueError::new_err("num features must be either None, or (0, N)"))?;
-        let d = PprRank::new(alpha, batch_size, dims, passes, steps, walks, k, negatives);
-        let loss = loss.map(|l| l.loss).unwrap_or(d.loss).with_weight_decay(weight_decay.unwrap_or(0f32));
-        Ok(PprRankLearner { ppr_rank: PprRank {
-            loss,
-            num_features,
-            compression: compression.unwrap_or(d.compression),
-            valid_pct: valid_pct.unwrap_or(d.valid_pct),
-            beta: beta.unwrap_or(d.beta),
-            optimizer: optimizer.map(|o| o.kind).unwrap_or(d.optimizer),
-            ..d
-        } })
-    }
-    
-    /// Simple Python representation 
-    pub fn __repr__(&self) -> String {
-        format!("{:?}", self)
-    }
-
-    ///    Learns the feature embeddings for a given graph.
-    ///    
-    ///    Parameters
-    ///    ----------
-    ///    graph : Graph
-    ///        Graph to use for construction.
-    ///    
-    ///    features : FeatureSet
-    ///        FeatureSet mapping nodes -> features
-    ///    
-    ///    feature_embeddings : mut NodeEmbeddings - Optional
-    ///        If provided, uses the feature_embeddings passed in as a starting point.  Otherwise,
-    ///        creates a new randomly initialized NodeEmbedding.
-    ///
-    ///        Default is new.
-    ///    
-    ///    indicator : Bool - Optional
-    ///        If provided, shows an indicator.
-    ///
-    ///        Default is True
-    ///    
-    ///    seed : Int - Optional
-    ///        If provided, uses the seed for all stochastic processes.
-    ///
-    ///        Default is a fixed global seed.
-    ///    
-    ///    Returns
-    ///    -------
-    ///    NodeEmbeddings
-    ///        Learned Feature Embeddings.
-    ///    
-    #[pyo3(signature = (graph, features, feature_embeddings=None, indicator=None, seed=None))]
-    pub fn learn_features(
-        &self, 
-        graph: &Graph, 
-        features: &mut FeatureSet,
-        feature_embeddings: Option<&mut NodeEmbeddings>,
-        indicator: Option<bool>,
-        seed: Option<u64>
-    ) -> PyResult<NodeEmbeddings> {
-
-        let ppr_rank = PprRank {
-            indicator: indicator.unwrap_or(true),
-            seed: seed.unwrap_or(SEED),
-            ..self.ppr_rank.clone()
-        };
-
-        let warm_start = take_warm_start(&graph.inner, &mut features.inner, feature_embeddings)?;
-        Ok(NodeEmbeddings::from(ppr_rank.learn_features(&graph.inner, &mut features.inner, warm_start)?))
-    }
-
-}
 
 #[pyclass]
 /// Method holding sparse embeddings
@@ -4731,7 +5447,31 @@ fn write_embeddings(
     py.detach(move || Ok(crate::io::write_embedding_matrix(&path, &keys, &values, dims, comp_level)?))
 }
 
-///    Each node's top-k personalised PageRank list, as PprRankLearner builds them: random walks
+///    The learning rate EmbeddingPropagator uses at an update, from the schedule it builds.
+///
+///    Parameters
+///    ----------
+///    schedule : String
+///        "cosine" or "constant", as EmbeddingPropagator's lr_schedule.
+///    alpha : Float
+///        The peak learning rate.
+///    step : Int
+///        The update, counted from 1.
+///    total : Int
+///        The number of updates training will make.
+///
+///    Returns
+///    -------
+///    Float - Can throw exception
+///
+#[pyfunction]
+fn learning_rate(schedule: &str, alpha: f32, step: usize, total: usize) -> PyResult<f32> {
+    let schedule: LearningRateSchedule = schedule.parse()?;
+    Ok(schedule.scheduler(alpha, total).compute(step))
+}
+
+///    Each node's top-k personalised PageRank list, as the listwise losses (EPLoss.listnet and
+///    the others) train on: random walks
 ///    with restart from every node, following edges in proportion to their weight, score each
 ///    node reached count / (walks * degree^beta); a node's list is its top k other nodes,
 ///    weighted score^compression and normalised to sum to 1.
@@ -4747,7 +5487,7 @@ fn write_embeddings(
 ///        When steps ~ [0,1), the probability of stopping after each step.  When steps ~ [1,inf],
 ///        a fixed walk length.
 ///    beta : Float - Optional
-///        Popularity discount.  Default is 0.8, as PprRankLearner.
+///        Popularity discount.  Default is 0.8.
 ///    compression : Float - Optional
 ///        Default is 1.
 ///    other_type_only : Bool - Optional
@@ -4779,17 +5519,16 @@ fn ppr_lists<'py>(
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
     let steps = Sample::steps(steps)
         .map_err(|_err| PyValueError::new_err("steps must be in (0, 1) or [1, inf)"))?;
-    let d = crate::algos::pprrank::PprListOptions::new(k, walks, steps);
-    let opts = crate::algos::pprrank::PprListOptions {
+    let d = PprListOptions::new(k, walks, steps);
+    let opts = PprListOptions {
         beta: beta.unwrap_or(d.beta),
         compression: compression.unwrap_or(d.compression),
         other_type_only: other_type_only.unwrap_or(d.other_type_only),
-        seed: seed.unwrap_or(SEED),
-        indicator: indicator.unwrap_or(d.indicator),
         ..d
     };
     let named = &graph.inner;
-    let (nodes, weights) = py.detach(|| crate::algos::pprrank::ppr_lists_named(named, &opts))?.into_parts();
+    let (seed, indicator) = (seed.unwrap_or(SEED), indicator.unwrap_or(true));
+    let (nodes, weights) = py.detach(|| crate::algos::pprrank::ppr_lists_named(named, &opts, seed, indicator))?.into_parts();
     let node_bytes: Vec<u8> = nodes.iter().flat_map(|n| (*n as i64).to_le_bytes()).collect();
     let weight_bytes: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
     Ok((PyBytes::new(py, &node_bytes), PyBytes::new(py, &weight_bytes)))
@@ -4799,6 +5538,7 @@ fn ppr_lists<'py>(
 fn cloverleaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Graph>()?;
     m.add_function(wrap_pyfunction!(ppr_lists, m)?)?;
+    m.add_function(wrap_pyfunction!(learning_rate, m)?)?;
     m.add_class::<Distance>()?;
     m.add_class::<PoincareDistance>()?;
     m.add_class::<GraphBuilder>()?;
@@ -4810,7 +5550,9 @@ fn cloverleaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NodeEmbeddings>()?;
     m.add_class::<VocabIterator>()?;
     m.add_class::<EPLoss>()?;
-    m.add_class::<PprRankLoss>()?;
+    m.add_class::<Negatives>()?;
+    m.add_class::<PprLists>()?;
+    m.add_class::<ListSample>()?;
     m.add_class::<OptimizerSpec>()?;
     m.add_class::<GraphAnn>()?;
     m.add_class::<EmbAnn>()?;
@@ -4825,7 +5567,6 @@ fn cloverleaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NeighborhoodAligner>()?;
     m.add_class::<NeighborhoodSampler>()?;
     m.add_class::<EmbeddingAligner>()?;
-    m.add_class::<PprRankLearner>()?;
     m.add_class::<PageRank>()?;
     m.add_class::<Smci>()?;
     m.add_class::<VpcgEmbedder>()?;

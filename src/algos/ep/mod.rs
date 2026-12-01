@@ -17,7 +17,7 @@ use rand_distr::StandardNormal;
 use rand_xorshift::XorShiftRng;
 use crate::autograd::*;
 
-use crate::graph::{Graph as CGraph,NodeID};
+use crate::graph::{Graph as CGraph,CDFGraph,NodeID};
 use crate::embeddings::EmbeddingStore;
 use crate::distance::Distance;
 use crate::geometry::Geometry;
@@ -29,13 +29,14 @@ use crate::named_graph::NamedGraph;
 use std::sync::Arc;
 use crate::algos::utils::node_seed;
 use crate::algos::grad_utils::scheduler::LRScheduler;
-use crate::algos::grad_utils::optimizer::{Optimizer,AdamOptimizer,OptimizerKind};
+use crate::algos::grad_utils::optimizer::{Optimizer,FeatureOptimizer,OptimizerKind};
+use crate::algos::pprrank::{ppr_lists_typed,WalkLibrary};
 use crate::algos::grad_utils::node_sampler::*;
 use crate::algos::grad_utils::accumulator::GradientAccumulator;
 
 use self::loss::*;
-use self::model::{Model,NodeCounts};
-use self::negatives::{HardNegatives, NegativeTypes, TypedNodes, RandomNegatives, HardPool};
+use self::model::{Mode,Model,NodeCounts};
+use self::negatives::{HardNegatives, NegativeTypes, TypedNodes, RandomNegatives, HardPool, NegativePool};
 use crate::vocab::Vocab;
 
 /// How the learning rate changes over training.
@@ -47,6 +48,20 @@ pub enum LearningRateSchedule {
 
     /// alpha throughout, as in the EP paper.
     Constant
+}
+
+impl LearningRateSchedule {
+    /// The schedule over `total_updates` updates peaking at `alpha`, evaluated at the 1-based
+    /// update count.
+    pub fn scheduler(&self, alpha: f32, total_updates: usize) -> LRScheduler {
+        match self {
+            LearningRateSchedule::CosineWarmup => {
+                let warm_up_steps = (total_updates as f32 / 5f32) as usize;
+                LRScheduler::cos_decay(alpha / 100f32, alpha, warm_up_steps, total_updates)
+            },
+            LearningRateSchedule::Constant => LRScheduler::constant(alpha)
+        }
+    }
 }
 
 /// How feature embeddings are initialised when no warm start is given.
@@ -205,6 +220,15 @@ impl EmbeddingPropagation {
             return Err(Error::InvalidArgument(
                 "random-walk hard negatives ignore node types; use nearest hard negatives with negative_types".into()))
         }
+        if matches!(self.hard_negatives, HardNegatives::RandomWalk(n) if n > 0) {
+            if let Loss::Listwise(_) = self.loss {
+                return Err(Error::InvalidArgument("hard negatives don't apply to the listwise losses".into()))
+            }
+            if self.loss.negative_pool().is_some() {
+                return Err(Error::InvalidArgument(
+                    "random-walk hard negatives replace sampled negatives; the loss scores a negative pool".into()))
+            }
+        }
         if !self.loss.supports(&self.geometry) {
             return Err(Error::InvalidArgument(format!(
                 "{:?} scores by dot product or cosine, so it needs geometry \"euclidean\", not {}",
@@ -224,9 +248,13 @@ impl EmbeddingPropagation {
         model: &M
     ) -> Result<NodeEmbeddings, Error> {
         features.prepare_for_learning(graph, warm_start.as_ref())?;
+        // Offsets from a shared namespace's features start at zero.
+        let offsets = |feature: usize| features.is_offset(feature);
+        let starts_at_zero: Option<&dyn Fn(usize) -> bool> =
+            if features.shared_namespace().is_some() { Some(&offsets) } else { None };
         let embeddings = self.learn_feature_embeddings(graph.graph(), &features.features,
                                                        warm_start.map(|w| w.embeddings), model,
-                                                       Some(graph.vocab()))?;
+                                                       Some(graph.vocab()), starts_at_zero)?;
         Ok(NodeEmbeddings { vocab: Arc::new(features.features.clone_vocab()), embeddings })
     }
 }
@@ -260,7 +288,7 @@ impl Default for EmbeddingPropagation {
 impl EmbeddingPropagation {
 
     /// Learns the feature embeddings, and a model's own weights (attention's) in the model.
-    pub fn learn<G: CGraph + Send + Sync, M: Model>(
+    pub fn learn<G: CGraph + CDFGraph + Send + Sync, M: Model>(
         &self, 
         graph: &G, 
         features: &FeatureStore,
@@ -271,17 +299,19 @@ impl EmbeddingPropagation {
             return Err(Error::InvalidArgument(
                 "negative_types needs node types: learn with learn_features and a NamedGraph".into()))
         }
-        self.learn_feature_embeddings(graph, features, feature_embeddings, model, None)
+        self.learn_feature_embeddings(graph, features, feature_embeddings, model, None, None)
     }
-    
-    // The uber expensive function
-    fn learn_feature_embeddings<G: CGraph + Send + Sync, M: Model>(
+
+    // The uber expensive function.  `starts_at_zero` picks the features initialised to zero
+    // rather than randomly, when there is no warm start.
+    fn learn_feature_embeddings<G: CGraph + CDFGraph + Send + Sync, M: Model>(
         &self,
         graph: &G,
         features: &FeatureStore,
         feature_embeddings: Option<EmbeddingStore>,
         model: &M,
-        vocab: Option<&Vocab>
+        vocab: Option<&Vocab>,
+        starts_at_zero: Option<&dyn Fn(usize) -> bool>
     ) -> Result<EmbeddingStore, Error> {
         self.validate()?;
 
@@ -294,11 +324,16 @@ impl EmbeddingPropagation {
             let mut fe = EmbeddingStore::new(features.num_features(), dims, Distance::Cosine);
             // Initialize embeddings as random
             initialize_embedding_store(&mut fe, self.init, &mut rng);
+            if let Some(zero) = starts_at_zero {
+                for idx in (0..fe.len()).filter(|idx| zero(*idx)) {
+                    fe.get_embedding_mut(idx).fill(0f32);
+                }
+            }
             fe
         };
         model.prepare(feature_embeddings.dims(), &mut rng)?;
 
-        let optimizer = AdamOptimizer::new(self.optimizer,
+        let optimizer = FeatureOptimizer::new(self.optimizer,
             feature_embeddings.dims(),
             feature_embeddings.len());
 
@@ -328,13 +363,7 @@ impl EmbeddingPropagation {
 
         let updates_per_pass = if epoch_grads.is_some() { 1 } else { steps_per_pass };
         let total_updates = updates_per_pass * self.passes;
-        let lr_scheduler = match self.lr_schedule {
-            LearningRateSchedule::CosineWarmup => {
-                let warm_up_steps = (total_updates as f32 / 5f32) as usize;
-                LRScheduler::cos_decay(self.alpha / 100f32, self.alpha, warm_up_steps, total_updates)
-            },
-            LearningRateSchedule::Constant => LRScheduler::constant(self.alpha)
-        };
+        let lr_scheduler = self.lr_schedule.scheduler(self.alpha, total_updates);
 
         // Noise 
         let noise_scheduler = if self.noise > 1e-9 {
@@ -357,6 +386,14 @@ impl EmbeddingPropagation {
         };
         let nearest = match self.hard_negatives { HardNegatives::Nearest(n) => Some(n), _ => None };
         let random_sampler = RandomNegatives::new(&self.hard_negatives, typed.as_ref(), num_nodes);
+        let pool_size = self.loss.negative_pool();
+
+        // A listwise loss's PPR lists, built once.
+        let lists = match &self.loss {
+            Loss::Listwise(listwise) => Some(ppr_lists_typed(
+                graph, vocab, listwise.lists(), self.seed.wrapping_add(1), self.indicator)?),
+            _ => None
+        };
 
         let mut last_error = std::f32::INFINITY;
         let step = AtomicUsize::new(1);
@@ -382,21 +419,25 @@ impl EmbeddingPropagation {
             node_idxs.shuffle(&mut rng);
             let err_cnt: (f32, usize) = node_idxs.par_iter().chunks(self.batch_size).enumerate().map(|(i, nodes)| {
 
-                let sampler = &random_sampler;
                 // Nearest hard negatives: this batch's pool, embedded with the current weights.
-                let pool = nearest.as_ref().map(|n| HardPool::build(
+                let hard_pool = nearest.as_ref().map(|n| HardPool::build(
                     n, typed.as_ref(), num_nodes, features, &feature_embeddings, model, &self.geometry,
                     node_seed(self.seed, pass, i, usize::MAX)));
-                
+                // The pool a loss scores every node of.
+                let pool = pool_size.map(|size| NegativePool::draw(
+                    size, typed.as_ref(), num_nodes, node_seed(self.seed, pass, i, usize::MAX)));
+                let negatives = BatchNegatives { sampler: &random_sampler, hard_pool: hard_pool.as_ref(),
+                                                 pool: pool.as_ref(), lists: lists.as_ref() };
+
                 let n_nodes = nodes.len();
                 // Compute grads for batch
                 let grads: Vec<_> = nodes.par_iter().filter_map(|node_id| {
                     let n_id = **node_id;
                     let mut rng = XorShiftRng::seed_from_u64(node_seed(self.seed, pass, i, n_id));
-                    let params = model.params();
-                    let (mut loss, hv_vars, thv_vars, hu_vars) = self.run_forward_pass(
-                        graph, n_id, &features, &feature_embeddings, 
-                        model, &params, sampler, pool.as_ref(), &mut rng);
+                    let params = model.params(Mode::Train);
+                    let (mut loss, vars) = self.run_forward_pass(
+                        graph, n_id, &features, &feature_embeddings,
+                        model, &params, &negatives, &mut rng);
 
                     loss = match self.loss_weighting {
                         LossWeighting::DegreeLog => {
@@ -418,7 +459,7 @@ impl EmbeddingPropagation {
                         Graph::print_graph(&loss);
                         None
                     } else if loss_value > 0f32 {
-                        let grads = self.extract_gradients(&loss, hv_vars, thv_vars, hu_vars, model, &params);
+                        let grads = self.extract_gradients(&loss, vars, model, &params);
                         Some((loss_value, grads))
                     } else {
                         None
@@ -525,16 +566,20 @@ impl EmbeddingPropagation {
             if valid_idxs.len() > 0 {
                 // Validate.  We use the same random seed for consistency across iterations.
                 let valid_errors = valid_idxs.par_iter().chunks(self.batch_size).enumerate().map(|(i, nodes)| {
-                    let sampler = &random_sampler;
-                    let pool = nearest.as_ref().map(|n| HardPool::build(
+                    let hard_pool = nearest.as_ref().map(|n| HardPool::build(
                         n, typed.as_ref(), num_nodes, features, &feature_embeddings, model, &self.geometry,
                         node_seed(self.seed.wrapping_sub(1), 0, i, usize::MAX)));
+                    let pool = pool_size.map(|size| NegativePool::draw(
+                        size, typed.as_ref(), num_nodes, node_seed(self.seed.wrapping_sub(1), 0, i, usize::MAX)));
+                    let negatives = BatchNegatives { sampler: &random_sampler, hard_pool: hard_pool.as_ref(),
+                                                     pool: pool.as_ref(), lists: lists.as_ref() };
 
                     nodes.par_iter().map(|node_id| {
                         let mut rng = XorShiftRng::seed_from_u64(self.seed.wrapping_sub(1));
+                        // Without dropout: the validation loss measures the model as it embeds.
                         let loss = self.run_forward_pass(
-                            graph, **node_id, &features, &feature_embeddings, 
-                            model, &model.params(), sampler, pool.as_ref(), &mut rng).0;
+                            graph, **node_id, &features, &feature_embeddings,
+                            model, &model.params(Mode::Evaluate), &negatives, &mut rng).0;
 
                         loss.value()[0]
                     }).sum::<f32>()
@@ -547,18 +592,22 @@ impl EmbeddingPropagation {
         Ok(feature_embeddings)
     }
 
-    fn run_forward_pass<G: CGraph + Send + Sync, R: Rng, S: NodeSampler, M: Model>(
-        &self, 
+    /// One node's loss, and the feature variables of every embedding that went into it.
+    fn run_forward_pass<G: CGraph + Send + Sync, R: Rng, M: Model>(
+        &self,
         graph: &G,
         node: NodeID,
         features: &FeatureStore,
         feature_embeddings: &EmbeddingStore,
         model: &M,
         params: &M::Params,
-        sampler: &S,
-        pool: Option<&HardPool>,
+        batch: &BatchNegatives,
         rng: &mut R
-    ) -> (ANode, NodeCounts, NodeCounts, Vec<NodeCounts>) {
+    ) -> (ANode, Vec<NodeCounts>) {
+        if let Loss::Listwise(listwise) = &self.loss {
+            return self.run_listwise_pass(listwise, graph, node, features, feature_embeddings, model, params, batch, rng)
+        }
+        let (sampler, pool) = (batch.sampler, batch.hard_pool);
         let g = &self.geometry;
         // h(v)
         let (hv_vars, hv) = model.construct_node_embedding(
@@ -578,12 +627,24 @@ impl EmbeddingPropagation {
         if let Some(pool) = pool {
             pool.nearest(graph, node, &thv.value(), g, &mut negatives);
         }
-        
-        let mut hu_vars = Vec::with_capacity(negatives.len());
+        // Every admissible node of the loss's pool.
+        if let Some(pool) = batch.pool {
+            negatives.extend(pool.candidates(node));
+        }
+        // InfoNCE's exclusions: the anchor itself and, when masked, its neighbours.
+        if let Loss::InfoNCE(infonce) = &self.loss {
+            let mut neighbours = if infonce.mask_neighbours() { graph.get_edges(node).0.to_vec() } else { Vec::new() };
+            neighbours.sort_unstable();
+            negatives.retain(|n| *n != node && neighbours.binary_search(n).is_err());
+        }
+
+        let mut vars = Vec::with_capacity(negatives.len() + 2);
+        vars.push(hv_vars);
+        vars.push(thv_vars);
         let mut hus = Vec::with_capacity(negatives.len());
         negatives.into_iter().for_each(|neg_node| {
             let (hu_var, hu) = model.construct_node_embedding(params, neg_node, 1f32, features, &feature_embeddings, rng);
-            hu_vars.push(hu_var);
+            vars.push(hu_var);
             hus.push(hu);
         });
 
@@ -591,8 +652,55 @@ impl EmbeddingPropagation {
         let hus: Vec<ANode> = hus.into_iter().map(|hu| g.to_space_node(hu)).collect();
         let loss = self.loss.compute(thv, g.to_space_node(hv), &hus, g);
 
-        (loss, hv_vars, thv_vars, hu_vars)
+        (loss, vars)
 
+    }
+
+    /// A listwise loss's forward pass: the node against its PPR list's entries (all, or a
+    /// sample) and its negatives, each embedded from its own features.  A negative that is the
+    /// node itself or one of the scored entries is left out, not redrawn.
+    fn run_listwise_pass<G: CGraph + Send + Sync, R: Rng, M: Model>(
+        &self,
+        listwise: &ListwiseLoss,
+        graph: &G,
+        node: NodeID,
+        features: &FeatureStore,
+        feature_embeddings: &EmbeddingStore,
+        model: &M,
+        params: &M::Params,
+        batch: &BatchNegatives,
+        rng: &mut R
+    ) -> (ANode, Vec<NodeCounts>) {
+        let g = &self.geometry;
+        let (list_nodes, list_weights) = match batch.lists {
+            Some(lists) => lists.get(node),
+            None => (&[][..], &[][..])
+        };
+        let (positives, positive_weights) = listwise.entries(list_nodes, list_weights, rng);
+        if positives.is_empty() {
+            return (Constant::scalar(0f32), Vec::new())
+        }
+
+        let mut negatives = Vec::new();
+        batch.sampler.sample_negatives(graph, node, &mut negatives, listwise.negatives().sampled_count(), rng);
+        if let Some(pool) = batch.pool {
+            negatives.extend(pool.candidates(node));
+        }
+        negatives.retain(|n| *n != node && !positives.contains(n));
+
+        let (hv_vars, hv) = model.construct_node_embedding(params, node, 1f32, features, feature_embeddings, rng);
+        let mut vars = Vec::with_capacity(positives.len() + negatives.len() + 1);
+        vars.push(hv_vars);
+        let mut items = Vec::with_capacity(positives.len() + negatives.len());
+        for other in positives.iter().chain(negatives.iter()) {
+            let (item_vars, item) = model.construct_node_embedding(params, *other, 1f32, features, feature_embeddings, rng);
+            vars.push(item_vars);
+            items.push(g.to_space_node(item));
+        }
+        let mut weights = positive_weights.into_owned();
+        weights.resize(items.len(), 0f32);
+        let loss = listwise.compute(&g.to_space_node(hv), &items, &weights, g);
+        (loss, vars)
     }
 
     /// The feature gradients, summed per feature, and the model's dense gradients (None without
@@ -601,9 +709,7 @@ impl EmbeddingPropagation {
     fn extract_gradients<M: Model>(
         &self, 
         loss: &ANode,
-        hv_vars: NodeCounts,
-        thv_vars: NodeCounts,
-        hu_vars: Vec<NodeCounts>,
+        vars: Vec<NodeCounts>,
         model: &M,
         params: &M::Params
     ) -> (HashMap<usize, Vec<f32>>, Option<Vec<f32>>) {
@@ -616,10 +722,8 @@ impl EmbeddingPropagation {
         agraph.backward(&loss);
 
         let mut grads = HashMap::new();
-        extract_grads(&agraph, &mut grads, hv_vars.into_iter());
-        extract_grads(&agraph, &mut grads, thv_vars.into_iter());
-        hu_vars.into_iter().for_each(|hu_var| {
-            extract_grads(&agraph, &mut grads, hu_var.into_iter());
+        vars.into_iter().for_each(|node_vars| {
+            extract_grads(&agraph, &mut grads, node_vars.into_iter());
         });
 
         let dense = model.dense_gradients(params, &agraph)
@@ -627,6 +731,15 @@ impl EmbeddingPropagation {
         (grads, dense)
     }
 
+}
+
+/// Where one batch's negatives come from: the random sampler, the nearest hard negatives' pool,
+/// the pool a loss scores every node of, and a listwise loss's PPR lists.
+struct BatchNegatives<'x, 'a, 'b> {
+    sampler: &'x RandomNegatives<'a, 'b>,
+    hard_pool: Option<&'x HardPool<'a, 'b>>,
+    pool: Option<&'x NegativePool<'a, 'b>>,
+    lists: Option<&'x WalkLibrary>
 }
 
 /// We extract the gradients for each unique feature.  The same feature can appear as a separate
@@ -1059,6 +1172,326 @@ mod ep_tests {
         assert!(right >= 120, "{} of 128 nearest products in the query's own market", right);
         // Without node types, negative_types can't be resolved.
         assert!(ep.learn(graph.graph(), features.store(), None, &model).is_err());
+    }
+
+    /// Mean cosine distance from node 1 to its own clique and to the other one.
+    fn clique_distances(embs: &EmbeddingStore) -> (f32, f32) {
+        let dist = |a: usize, b: usize| Distance::Cosine.compute(embs.get_embedding(a), embs.get_embedding(b));
+        ((2..20).map(|i| dist(1, i)).sum::<f32>() / 18., (21..40).map(|i| dist(1, i)).sum::<f32>() / 19.)
+    }
+
+    fn averaged() -> super::model::AveragedFeatureModel {
+        super::model::AveragedFeatureModel::new(Sample::All, Sample::All, false, false)
+    }
+
+    fn id_features(graph: &CumCSR) -> FeatureStore {
+        let mut features = FeatureStore::new(graph.len());
+        features.fill_missing_nodes();
+        features
+    }
+
+    fn ppr_options() -> crate::algos::pprrank::PprListOptions {
+        crate::algos::pprrank::PprListOptions::new(6, 60, Sample::steps(0.5).unwrap())
+    }
+
+    fn listwise(objective: ListObjective, negatives: Negatives, sample: Option<ListSample>) -> Loss {
+        Loss::listwise(objective, 0.2, negatives, ppr_options(), sample).unwrap()
+    }
+
+    /// InfoNCE trains, with sampled negatives or a per-batch pool, with and without masking
+    /// neighbours, in Euclidean space and in the ball.
+    #[test]
+    fn test_infonce_learns_the_cliques() {
+        use crate::geometry::{Curvature, PoincareBall};
+        let graph = two_cliques();
+        let features = id_features(&graph);
+        let cases = [(Negatives::sampled(5).unwrap(), false), (Negatives::sampled(5).unwrap(), true),
+                     (Negatives::pool(12).unwrap(), false), (Negatives::pool(12).unwrap(), true)];
+        for (negatives, mask) in cases {
+            let ep = EmbeddingPropagation { loss: Loss::infonce(0.2, negatives, mask).unwrap(),
+                                            ..quick_ep(UpdateFrequency::Batch, 0.02, 30) };
+            let embs = ep.learn(&graph, &features, None, &averaged()).unwrap();
+            let (within, across) = clique_distances(&embs);
+            assert!(across - within > 0.5, "{:?} mask {}: within {}, across {}", negatives, mask, within, across);
+        }
+        // In the ball, with the tangent vectors clipped: unclipped, id-only features drift to
+        // the edge, where every distance grows together.
+        let ball = PoincareBall::new(Curvature::new(0.5).unwrap(), Some(1.0)).unwrap();
+        let ep = EmbeddingPropagation { loss: Loss::infonce(0.5, Negatives::sampled(5).unwrap(), false).unwrap(),
+                                        geometry: Geometry::Poincare(ball), ..quick_ep(UpdateFrequency::Batch, 0.02, 60) };
+        let embs = ep.learn(&graph, &features, None, &averaged()).unwrap();
+        let point = |i: usize| { let mut v = embs.get_embedding(i).to_vec(); ep.geometry.to_space(&mut v); v };
+        let dist = |a: usize, b: usize| ball.curvature().distance(&point(a), &point(b));
+        let within = (2..20).map(|i| dist(1, i)).sum::<f32>() / 18.;
+        let across = (21..40).map(|i| dist(1, i)).sum::<f32>() / 19.;
+        assert!(across - within > 0.2, "poincare: within {}, across {}", within, across);
+    }
+
+    /// Every listwise objective trains inside Embedding Propagation, with sampled or pooled
+    /// negatives, whole lists or samples of them, and batch or epoch updates.
+    #[test]
+    fn test_listwise_losses_learn_the_cliques() {
+        let graph = two_cliques();
+        let features = id_features(&graph);
+        let sampled = Negatives::sampled(5).unwrap();
+        let cases = [
+            (ListObjective::ListNet { passive: false }, sampled, None, UpdateFrequency::Batch),
+            (ListObjective::ListNet { passive: true }, sampled, Some(ListSample::uniform(3).unwrap()), UpdateFrequency::Batch),
+            (ListObjective::ListMLE, sampled, None, UpdateFrequency::Batch),
+            (ListObjective::ListMLE, Negatives::pool(12).unwrap(), Some(ListSample::by_weight(3).unwrap()), UpdateFrequency::Batch),
+            (ListObjective::ApproxNdcg, sampled, None, UpdateFrequency::Batch),
+            (ListObjective::LambdaRank, sampled, None, UpdateFrequency::Batch),
+            (ListObjective::LambdaRank, Negatives::pool(12).unwrap(), None, UpdateFrequency::Epoch),
+        ];
+        for (objective, negatives, sample, mode) in cases {
+            let (alpha, passes) = if mode == UpdateFrequency::Epoch { (0.05, 100) } else { (0.02, 30) };
+            let ep = EmbeddingPropagation { loss: listwise(objective, negatives, sample), valid_pct: 0.1,
+                                            loss_weighting: LossWeighting::DegreeLog, ..quick_ep(mode, alpha, passes) };
+            let embs = ep.learn(&graph, &features, None, &averaged()).unwrap();
+            let (within, across) = clique_distances(&embs);
+            assert!(across - within > 0.5, "{:?} {:?} {:?}: within {}, across {}", objective, negatives, sample, within, across);
+        }
+    }
+
+    /// A listwise loss with attention pooling, feature sampling and dropout, in the ball.
+    #[test]
+    fn test_listwise_trains_with_attention_and_dropout() {
+        use super::model::Dropout;
+        let (graph, features) = two_cliques_with_pairs();
+        let p = Dropout::new(0.1).unwrap();
+        let model = super::model::AttentionFeatureModel::new(2, Sample::Fixed(2), Sample::Fixed(5), false, false).unwrap()
+            .with_dropout(p, p);
+        let ep = EmbeddingPropagation { loss: listwise(ListObjective::ListNet { passive: false }, Negatives::sampled(4).unwrap(), None),
+                                        valid_pct: 0.1, ..attention_ep(UpdateFrequency::Batch, 20) };
+        let fe = ep.learn(&graph, &features, None, &model).unwrap();
+        assert!(model.weights().unwrap().out().iter().any(|v| v.abs() > 1e-3), "the output projection didn't train");
+        let embs = embed_nodes(&features, &fe, &model);
+        let dist = |a: usize, b: usize| Distance::Cosine.compute(&embs[a], &embs[b]);
+        let within = (2..20).map(|i| dist(1, i)).sum::<f32>() / 18.;
+        let across = (21..40).map(|i| dist(1, i)).sum::<f32>() / 19.;
+        assert!(across - within > 0.35, "within-clique distance {}, across {}", within, across);
+    }
+
+    /// Typed listwise training: each query's list holds products only, its negatives are
+    /// products, and its nearest products end up its own market's.
+    #[test]
+    fn test_listwise_with_typed_lists_and_negatives() {
+        let (graph, mut features) = two_markets();
+        let lists = crate::algos::pprrank::PprListOptions { other_type_only: true, ..ppr_options() };
+        for negatives in [Negatives::sampled(4).unwrap(), Negatives::pool(12).unwrap()] {
+            let ep = EmbeddingPropagation {
+                loss: Loss::listwise(ListObjective::ListMLE, 0.2, negatives, lists, None).unwrap(),
+                negative_types: Some("query=product;product=query".parse().unwrap()),
+                ..quick_ep(UpdateFrequency::Batch, 0.02, 40)
+            };
+            let embs = ep.learn_features(&graph, &mut features, None, &averaged()).unwrap();
+            let point = |t: &str, n: String| {
+                let node = graph.node_id(t, &n).unwrap();
+                embs.embeddings.get_embedding(features.store().get_features(node)[0]).to_vec()
+            };
+            let mut right = 0;
+            for c in 0..2 {
+                for q in 0..8 {
+                    let x = point("query", format!("q{}-{}", c, q));
+                    let mut d: Vec<(f32, usize)> = (0..2).flat_map(|cc| (0..8).map(move |p| (cc, p)))
+                        .map(|(cc, p)| (Distance::Cosine.compute(&x, &point("product", format!("p{}-{}", cc, p))), cc))
+                        .collect();
+                    d.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    right += d[..8].iter().filter(|(_, cc)| *cc == c).count();
+                }
+            }
+            assert!(right >= 120, "{:?}: {} of 128 nearest products in the query's own market", negatives, right);
+            // Lists by node type need the node types.
+            assert!(EmbeddingPropagation { negative_types: None, ..ep }.learn(graph.graph(), features.store(), None, &averaged()).is_err());
+        }
+    }
+
+    /// The forward pass leaves out what the losses exclude: for a listwise loss the node itself
+    /// and its list's entries, for InfoNCE the node and (masked) its neighbours.  A node with an
+    /// empty list has no loss and no variables.
+    #[test]
+    fn test_forward_pass_exclusions() {
+        // Two cliques, plus node 40, which nothing leads out of: its list is empty.
+        let mut edges = Vec::new();
+        for c in 0..2 {
+            for a in 0..20 {
+                for b in 0..20 {
+                    if a != b { edges.push((c * 20 + a, c * 20 + b, 1f32)); }
+                }
+            }
+        }
+        edges.push((39, 40, 1.));
+        let graph = CumCSR::convert(CSR::construct_from_edges(edges, false));
+        let features = id_features(&graph);
+        let model = averaged();
+        let mut fe = EmbeddingStore::new(features.num_features(), 4, Distance::Cosine);
+        let mut rng = XorShiftRng::seed_from_u64(2);
+        initialize_embedding_store(&mut fe, EmbeddingInit::UnitNorm, &mut rng);
+        let lists = ppr_lists_typed(&graph, None, &ppr_options(), 3, false).unwrap();
+        assert!(lists.get(40).0.is_empty() && lists.get(1).0.len() == 6);
+        let sampler = RandomNegatives::new(&HardNegatives::None, None, graph.len());
+        let pool = NegativePool::draw(400, None, graph.len(), 5);
+        let params = model.params(Mode::Train);
+
+        let ep = EmbeddingPropagation { loss: listwise(ListObjective::ListMLE, Negatives::pool(400).unwrap(), None),
+                                        ..quick_ep(UpdateFrequency::Batch, 0.01, 1) };
+        let batch = BatchNegatives { sampler: &sampler, hard_pool: None, pool: Some(&pool), lists: Some(&lists) };
+        let (loss, vars) = ep.run_forward_pass(&graph, 40, &features, &fe, &model, &params, &batch, &mut rng);
+        assert_eq!(loss.value()[0], 0.);
+        assert!(vars.is_empty());
+
+        let positives = lists.get(1).0;
+        let admissible = pool.candidates(1).count();
+        let scored = pool.candidates(1).filter(|n| !positives.contains(n)).count();
+        assert!(pool.candidates(1).all(|n| n != 1) && scored < admissible, "the pool holds some of the list");
+        let (loss, vars) = ep.run_forward_pass(&graph, 1, &features, &fe, &model, &params, &batch, &mut rng);
+        assert!(loss.value()[0] > 0.);
+        assert_eq!(vars.len(), 1 + positives.len() + scored);
+
+        // Sampled negatives that hit the list are dropped, not redrawn.
+        let ep = EmbeddingPropagation { loss: listwise(ListObjective::ListMLE, Negatives::sampled(200).unwrap(), None), ..ep };
+        let batch = BatchNegatives { pool: None, ..batch };
+        let (_, vars) = ep.run_forward_pass(&graph, 1, &features, &fe, &model, &params, &batch, &mut rng);
+        assert!(vars.len() < 1 + positives.len() + 200 && vars.len() > 1 + positives.len() + 100, "{}", vars.len());
+
+        // InfoNCE over the pool: everything but node 1, and with masking but its clique too.
+        for (mask, expected) in [(false, admissible), (true, pool.candidates(1).filter(|n| *n >= 20).count())] {
+            let ep = EmbeddingPropagation { loss: Loss::infonce(0.2, Negatives::pool(400).unwrap(), mask).unwrap(), ..quick_ep(UpdateFrequency::Batch, 0.01, 1) };
+            let batch = BatchNegatives { pool: Some(&pool), lists: None, ..batch };
+            let (loss, vars) = ep.run_forward_pass(&graph, 1, &features, &fe, &model, &params, &batch, &mut rng);
+            assert!(loss.value()[0] > 0.);
+            assert_eq!(vars.len(), 2 + expected, "mask_neighbours {}", mask);
+        }
+    }
+
+    /// The row-wise optimizers train Embedding Propagation.
+    #[test]
+    fn test_rowwise_optimizers_learn() {
+        let graph = two_cliques();
+        let features = id_features(&graph);
+        for (optimizer, alpha) in [(OptimizerKind::RowwiseAdam, 0.02), (OptimizerKind::RowwiseAdagrad, 0.1)] {
+            for mode in [UpdateFrequency::Batch, UpdateFrequency::Epoch] {
+                let passes = if mode == UpdateFrequency::Epoch { 150 } else { 40 };
+                let ep = EmbeddingPropagation { optimizer, ..quick_ep(mode, alpha, passes) };
+                let (within, across) = clique_distances(&ep.learn(&graph, &features, None, &averaged()).unwrap());
+                assert!(across - within > 0.8, "{:?} {:?}: within {}, across {}", optimizer, mode, within, across);
+            }
+        }
+    }
+
+    /// Training with embedding dropout still learns, and a model evaluates the same with or
+    /// without it (the validation loss runs without dropout).
+    #[test]
+    fn test_embedding_dropout_trains() {
+        use super::model::Dropout;
+        let graph = two_cliques();
+        let features = id_features(&graph);
+        let model = averaged().with_embedding_dropout(Dropout::new(0.3).unwrap());
+        let ep = EmbeddingPropagation { valid_pct: 0.1, ..quick_ep(UpdateFrequency::Batch, 0.02, 40) };
+        let embs = ep.learn(&graph, &features, None, &model).unwrap();
+        let (within, across) = clique_distances(&embs);
+        assert!(across - within > 0.8, "within {}, across {}", within, across);
+
+        // The validation forward pass: the same loss from the dropout model as from a plain one.
+        let sampler = RandomNegatives::new(&HardNegatives::None, None, graph.len());
+        let batch = BatchNegatives { sampler: &sampler, hard_pool: None, pool: None, lists: None };
+        let start = quick_ep(UpdateFrequency::Batch, 0.02, 0).learn(&graph, &features, None, &model).unwrap();
+        let loss_of = |m: &super::model::AveragedFeatureModel, mode: Mode, seed: u64| {
+            let mut rng = XorShiftRng::seed_from_u64(seed);
+            ep.run_forward_pass(&graph, 0, &features, &start, m, &m.params(mode), &batch, &mut rng).0.value()[0]
+        };
+        let plain = averaged();
+        for seed in 0..8 {
+            assert_eq!(loss_of(&model, Mode::Evaluate, seed), loss_of(&plain, Mode::Evaluate, seed));
+            assert_eq!(loss_of(&model, Mode::Evaluate, seed), loss_of(&model, Mode::Evaluate, seed));
+        }
+        assert!((0..8).any(|seed| loss_of(&model, Mode::Train, seed) != loss_of(&plain, Mode::Train, seed)),
+                "dropout changes the training loss");
+    }
+
+    /// Features loaded under a shared namespace: the node-type features (offsets) start at zero,
+    /// the shared ones and a featureless node's own don't; a warm start is left alone; and the
+    /// offsets train away from zero.
+    #[test]
+    fn test_offsets_start_at_zero() {
+        use crate::feature_store::FeatureNamespace;
+        let (graph, mut features) = two_markets();
+        let path = std::env::temp_dir().join(format!("cloverleaf-ep-offsets-{}", std::process::id()));
+        let mut lines = String::new();
+        for c in 0..2 {
+            for i in 0..7 {
+                lines.push_str(&format!("query\tq{}-{}\tmarket{} item{}\n", c, i, c, i));
+                lines.push_str(&format!("product\tp{}-{}\tmarket{} item{}\n", c, i, c, i));
+            }
+        }
+        std::fs::write(&path, lines).unwrap();
+        let res = features.load_into(path.to_str().unwrap(), &FeatureNamespace::node_type_and_shared("word").unwrap());
+        std::fs::remove_file(&path).unwrap();
+        res.unwrap();
+
+        let ep = |passes| EmbeddingPropagation { loss: Loss::StarSpace(0.5, 3), ..quick_ep(UpdateFrequency::Batch, 0.02, passes) };
+        let init = ep(0).learn_features(&graph, &mut features, None, &averaged()).unwrap();
+        let is_zero = |e: &NodeEmbeddings, f: usize| e.embeddings.get_embedding(f).iter().all(|v| *v == 0.);
+        let (mut offsets, mut others) = (0, 0);
+        for f in 0..features.num_features() {
+            let (namespace, _) = features.feature_name(f).unwrap();
+            let offset = namespace == "query" || namespace == "product";
+            assert_eq!(is_zero(&init, f), offset, "feature {:?}", features.feature_name(f));
+            if offset { offsets += 1 } else { others += 1 }
+        }
+        // 2 market + 7 item words per node type; the 9 shared words, and 4 featureless nodes.
+        assert_eq!((offsets, others), (2 * 9, 9 + 4));
+
+        let trained = ep(10).learn_features(&graph, &mut features, None, &averaged()).unwrap();
+        let moved = (0..features.num_features()).filter(|f| features.is_offset(*f) && !is_zero(&trained, *f)).count();
+        assert!(moved > offsets / 2, "{} of {} offsets trained", moved, offsets);
+
+        // A warm start keeps its values, zero or not.
+        let kept = ep(0).learn_features(&graph, &mut features, Some(NodeEmbeddings {
+            vocab: trained.vocab.clone(), embeddings: trained.embeddings }), &averaged()).unwrap();
+        assert_eq!((0..features.num_features()).filter(|f| features.is_offset(*f) && !is_zero(&kept, *f)).count(), moved);
+    }
+
+    /// The trainer's schedule: cosine with a fifth of the updates as warmup, from and back to
+    /// alpha / 100, or constant.
+    #[test]
+    fn test_learning_rate_schedule() {
+        let cosine = LearningRateSchedule::CosineWarmup.scheduler(0.5, 100);
+        assert!((cosine.compute(20) - 0.5).abs() < 1e-6 && (cosine.compute(100) - 0.005).abs() < 1e-6);
+        assert!((cosine.compute(10) - (0.005 + 0.5 * 0.495)).abs() < 1e-6, "{}", cosine.compute(10));
+        let want = 0.005 + 0.5 * 0.495 * (1. + (std::f32::consts::PI * 0.5).cos());
+        assert!((cosine.compute(60) - want).abs() < 1e-6);
+        let constant = LearningRateSchedule::Constant.scheduler(0.5, 100);
+        assert_eq!((constant.compute(1), constant.compute(100)), (0.5, 0.5));
+    }
+
+    /// Hard negatives don't combine with the listwise losses or with a loss's negative pool.
+    #[test]
+    fn test_validate_rejects_hard_negatives_with_the_new_losses() {
+        use self::negatives::NearestNegatives;
+        let sampled = Negatives::sampled(3).unwrap();
+        let pool = Negatives::pool(8).unwrap();
+        let nearest = HardNegatives::Nearest(NearestNegatives::new(1, 4).unwrap());
+        let listnet = |n| listwise(ListObjective::ListNet { passive: false }, n, None);
+        let bad = [
+            EmbeddingPropagation { loss: listnet(sampled), hard_negatives: HardNegatives::RandomWalk(1), ..EmbeddingPropagation::default() },
+            EmbeddingPropagation { loss: listnet(sampled), hard_negatives: nearest, ..EmbeddingPropagation::default() },
+            EmbeddingPropagation { loss: Loss::infonce(0.1, sampled, false).unwrap(), hard_negatives: nearest, ..EmbeddingPropagation::default() },
+            EmbeddingPropagation { loss: Loss::infonce(0.1, pool, false).unwrap(), hard_negatives: HardNegatives::RandomWalk(1),
+                                   ..EmbeddingPropagation::default() },
+        ];
+        for ep in bad.iter() {
+            assert!(ep.validate().is_err(), "{:?}", ep);
+        }
+        let good = [
+            EmbeddingPropagation { loss: Loss::infonce(0.1, sampled, true).unwrap(), hard_negatives: HardNegatives::RandomWalk(1),
+                                   ..EmbeddingPropagation::default() },
+            EmbeddingPropagation { loss: listnet(pool), geometry: Geometry::new("poincare", Some(1.), None).unwrap(),
+                                   ..EmbeddingPropagation::default() },
+        ];
+        for ep in good.iter() {
+            ep.validate().unwrap();
+        }
     }
 
     /// Settings that can't train are rejected before training starts.

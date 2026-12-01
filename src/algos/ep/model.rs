@@ -14,13 +14,61 @@ use crate::graph::{Graph as CGraph,NodeID, CDFtoP};
 use crate::algos::aggregator::FeatureAggregator;
 use crate::algos::grad_utils::optimizer::DenseAdam;
 use crate::algos::utils::{Sample,weighted_reservoir_sample,reservoir_sample};
-use super::attention::{attention_pool,AttentionVars,AttentionWeights};
+use super::attention::{attention_pool_dropout,AttentionVars,AttentionWeights};
+
+/// Whether a forward pass trains, with dropout, or evaluates (validation, and the nearest
+/// negatives' pool during it), without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Train,
+    Evaluate
+}
+
+/// A dropout probability, in [0, 1).  Dropout is inverted: each coordinate is kept with
+/// probability 1 - p and scaled by 1 / (1 - p), so the expected value is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Dropout(f32);
+
+impl Dropout {
+    /// No dropout.
+    pub const NONE: Dropout = Dropout(0f32);
+
+    pub fn new(p: f32) -> Result<Self, Error> {
+        if (0f32..1f32).contains(&p) {
+            Ok(Dropout(p))
+        } else {
+            Err(Error::InvalidArgument(format!("dropout must be in [0, 1), got {}", p)))
+        }
+    }
+
+    pub fn rate(&self) -> f32 {
+        self.0
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.0 > 0f32
+    }
+
+    /// The dropout a pass in `mode` applies: this when training, none when evaluating.
+    pub fn in_mode(self, mode: Mode) -> Dropout {
+        match mode {
+            Mode::Train => self,
+            Mode::Evaluate => Dropout::NONE
+        }
+    }
+
+    /// Fills `mask` with a fresh mask: 0 with probability p, else 1 / (1 - p).
+    pub fn fill_mask(&self, mask: &mut [f32], rng: &mut impl Rng) {
+        let keep = 1f32 / (1f32 - self.0);
+        mask.iter_mut().for_each(|m| *m = if rng.gen::<f32>() < self.0 { 0f32 } else { keep });
+    }
+}
 
 /// Main interface for model.  Needs to be threadsafe
 pub trait Model: Send + Sync {
 
-    /// What a forward pass reads besides the feature embeddings: nothing for the averaged model,
-    /// the attention weights as autograd variables for attention.  Made once per forward pass
+    /// What a forward pass reads besides the feature embeddings: the dropout in effect, and for
+    /// attention the attention weights as autograd variables.  Made once per forward pass
     /// (`params`), so all of one node's embeddings use the same weights.
     type Params;
 
@@ -28,7 +76,8 @@ pub trait Model: Send + Sync {
     /// weights, or checks the ones it was warm-started with fit.
     fn prepare(&self, dims: usize, rng: &mut impl Rng) -> Result<(), Error>;
 
-    fn params(&self) -> Self::Params;
+    /// The parameters of one forward pass.  Dropout applies only in [`Mode::Train`].
+    fn params(&self, mode: Mode) -> Self::Params;
 
     /// Given a node, construct a node embedding from its features.
     fn construct_node_embedding<R: Rng>(
@@ -84,7 +133,10 @@ pub struct AveragedFeatureModel {
     weighted_neighbor_sampling: bool,
        
     /// If true, during reconstruction, nodes are blended according to their edge weights.
-    weighted_neighbor_averaging: bool
+    weighted_neighbor_averaging: bool,
+
+    /// In training, dropout on each occurrence of a feature's embedding before it is pooled.
+    embedding_dropout: Dropout
 }
 
 impl AveragedFeatureModel {
@@ -94,45 +146,54 @@ impl AveragedFeatureModel {
         weighted_neighbor_sampling: bool,
         weighted_neighbor_averaging: bool
     ) -> Self {
-        AveragedFeatureModel { 
-            max_features, 
-            max_neighbor_nodes, 
+        AveragedFeatureModel {
+            max_features,
+            max_neighbor_nodes,
             weighted_neighbor_averaging,
-            weighted_neighbor_sampling
+            weighted_neighbor_sampling,
+            embedding_dropout: Dropout::NONE
         }
+    }
+
+    /// In training, every occurrence of a feature in a pooled set gets its own dropout mask
+    /// over its embedding's coordinates before the mean, whose denominator is unchanged.
+    pub fn with_embedding_dropout(self, embedding_dropout: Dropout) -> Self {
+        AveragedFeatureModel { embedding_dropout, ..self }
     }
 }
 
 impl Model for AveragedFeatureModel {
-    type Params = ();
+    /// The embedding dropout in effect.
+    type Params = Dropout;
 
     fn prepare(&self, _dims: usize, _rng: &mut impl Rng) -> Result<(), Error> {
         Ok(())
     }
 
-    fn params(&self) {}
+    fn params(&self, mode: Mode) -> Dropout {
+        self.embedding_dropout.in_mode(mode)
+    }
 
     fn construct_node_embedding<R: Rng>(
         &self,
-        _params: &(),
+        params: &Dropout,
         node: NodeID,
         weight: f32,
         feature_store: &FeatureStore,
         feature_embeddings: &EmbeddingStore,
         rng: &mut R
     ) -> (NodeCounts, ANode) {
-        construct_node_embedding(
-            node,
-            weight,
+        construct_from_multiple_nodes(
+            std::iter::once((node, weight)),
             feature_store,
             feature_embeddings,
             self.max_features,
-            rng)
+            None, *params, rng)
     }
 
     fn reconstruct_node_embedding<G: CGraph, R: Rng>(
         &self,
-        _params: &(),
+        params: &Dropout,
         graph: &G,
         node: NodeID,
         feature_store: &FeatureStore,
@@ -147,6 +208,7 @@ impl Model for AveragedFeatureModel {
             self.max_neighbor_nodes,
             self.max_features,
             None,
+            *params,
             self.weighted_neighbor_sampling,
             self.weighted_neighbor_averaging,
             rng)
@@ -154,20 +216,20 @@ impl Model for AveragedFeatureModel {
 
     fn construct_from_multiple_nodes<I: Iterator<Item=(NodeID, f32)>, R: Rng>(
         &self,
-        _params: &(),
+        params: &Dropout,
         nodes: I,
         feature_store: &FeatureStore,
         feature_embeddings: &EmbeddingStore,
         rng: &mut R
-    ) -> (NodeCounts, ANode) { 
+    ) -> (NodeCounts, ANode) {
         construct_from_multiple_nodes(
-            nodes, feature_store, 
-            feature_embeddings, 
+            nodes, feature_store,
+            feature_embeddings,
             self.max_features,
-            None, rng)
+            None, *params, rng)
     }
 
-    fn dense_gradients(&self, _params: &(), _graph: &Graph) -> Option<Vec<f32>> {
+    fn dense_gradients(&self, _params: &Dropout, _graph: &Graph) -> Option<Vec<f32>> {
         None
     }
 
@@ -195,6 +257,13 @@ pub struct AttentionFeatureModel {
     /// If true, a reconstruction weights its neighbours by their edge weights
     weighted_neighbor_averaging: bool,
 
+    /// In training, dropout on each token's embedding where it enters the mean term (the
+    /// projections read the undropped embeddings).
+    embedding_dropout: Dropout,
+
+    /// In training, dropout on each pooled node's attention term before it is added to the mean.
+    attention_dropout: Dropout,
+
     /// The current weights: None until `prepare` initialises them, unless warm-started.
     /// Readers clone the Arc; an update swaps in a new one.
     weights: RwLock<Option<Arc<AttentionWeights>>>,
@@ -217,8 +286,15 @@ impl AttentionFeatureModel {
         }
         Ok(AttentionFeatureModel {
             heads, max_features, max_neighbor_nodes, weighted_neighbor_sampling,
-            weighted_neighbor_averaging, weights: RwLock::new(None), optimizer: Mutex::new(None)
+            weighted_neighbor_averaging, embedding_dropout: Dropout::NONE, attention_dropout: Dropout::NONE,
+            weights: RwLock::new(None), optimizer: Mutex::new(None)
         })
+    }
+
+    /// In training, `embedding` dropout masks each token's embedding where it enters the mean
+    /// term, and `attention` dropout each pooled node's attention term before it is added.
+    pub fn with_dropout(self, embedding: Dropout, attention: Dropout) -> Self {
+        AttentionFeatureModel { embedding_dropout: embedding, attention_dropout: attention, ..self }
     }
 
     /// Starts training from `weights` (e.g. a GPU-trained model's) rather than fresh ones.
@@ -263,6 +339,17 @@ impl FeatureModel {
             None => FeatureModel::Averaged(AveragedFeatureModel::new(max_features, max_neighbor_nodes,
                 weighted_neighbor_sampling, weighted_neighbor_averaging))
         })
+    }
+
+    /// The model with dropout in training: `embedding` on feature embeddings before pooling,
+    /// `attention` on attention's added term, which only an attention model has.
+    pub fn with_dropout(self, embedding: Dropout, attention: Dropout) -> Result<Self, Error> {
+        match self {
+            FeatureModel::Averaged(_) if attention.is_active() => Err(Error::InvalidArgument(
+                "attention_dropout needs an attention model (attention_heads)".into())),
+            FeatureModel::Averaged(model) => Ok(FeatureModel::Averaged(model.with_embedding_dropout(embedding))),
+            FeatureModel::Attention(model) => Ok(FeatureModel::Attention(model.with_dropout(embedding, attention)))
+        }
     }
 
     /// Continues an attention model from `aggregator`'s weights, which must be attention
@@ -321,8 +408,9 @@ impl Model for AttentionFeatureModel {
         Ok(())
     }
 
-    fn params(&self) -> AttentionVars {
+    fn params(&self, mode: Mode) -> AttentionVars {
         AttentionVars::new(&self.weights().expect("prepare runs before training"))
+            .with_dropout(self.embedding_dropout.in_mode(mode), self.attention_dropout.in_mode(mode))
     }
 
     fn construct_node_embedding<R: Rng>(
@@ -335,7 +423,7 @@ impl Model for AttentionFeatureModel {
         rng: &mut R
     ) -> (NodeCounts, ANode) {
         construct_from_multiple_nodes(std::iter::once((node, weight)), feature_store,
-            feature_embeddings, self.max_features, Some(params), rng)
+            feature_embeddings, self.max_features, Some(params), Dropout::NONE, rng)
     }
 
     fn reconstruct_node_embedding<G: CGraph, R: Rng>(
@@ -355,6 +443,7 @@ impl Model for AttentionFeatureModel {
             self.max_neighbor_nodes,
             self.max_features,
             Some(params),
+            Dropout::NONE,
             self.weighted_neighbor_sampling,
             self.weighted_neighbor_averaging,
             rng)
@@ -369,7 +458,7 @@ impl Model for AttentionFeatureModel {
         rng: &mut R
     ) -> (NodeCounts, ANode) { 
         construct_from_multiple_nodes(nodes, feature_store, feature_embeddings,
-            self.max_features, Some(params), rng)
+            self.max_features, Some(params), Dropout::NONE, rng)
     }
 
     fn dense_gradients(&self, params: &AttentionVars, graph: &Graph) -> Option<Vec<f32>> {
@@ -396,7 +485,7 @@ impl Model for AttentionFeatureModel {
 pub type NodeCounts = HashMap<usize, (ANode, f32)>;
 
 /// Gets the feature embeddings for a node, adding or updating the counts, and returns the
-/// features it sampled.
+/// features it sampled and the weight each was counted with.
 pub fn collect_embeddings_from_node<R: Rng>(
     node: NodeID,
     mut weight: f32,
@@ -405,7 +494,7 @@ pub fn collect_embeddings_from_node<R: Rng>(
     feat_map: &mut NodeCounts,
     max_features: Sample,
     rng: &mut R
-) -> Vec<usize> {
+) -> (Vec<usize>, f32) {
     let feats = feature_store.get_features(node);
     // Scale the node weight by the dropout correction so the feature sample stays unbiased.
     let (max_features, scalar) = max_features.sample(feats.len(), true, rng);
@@ -420,7 +509,7 @@ pub fn collect_embeddings_from_node<R: Rng>(
             feat_map.insert(*feat, (v, weight));
         }
     }
-    chosen
+    (chosen, weight)
 }
 
 // H(n)
@@ -434,16 +523,8 @@ pub fn construct_node_embedding<R: Rng>(
     max_features: Sample,
     rng: &mut R
 ) -> (NodeCounts, ANode) {
-    let mut feature_map = HashMap::new();
-    collect_embeddings_from_node(node, weight, 
-                                 feature_store, 
-                                 feature_embeddings, 
-                                 &mut feature_map,
-                                 max_features,
-                                 rng);
-
-    let mean = mean_embeddings(feature_map.values());
-    (feature_map, mean)
+    construct_from_multiple_nodes(std::iter::once((node, weight)), feature_store,
+        feature_embeddings, max_features, None, Dropout::NONE, rng)
 }
 
 // ~H(n)
@@ -458,6 +539,7 @@ fn reconstruct_node_embedding<G: CGraph, R: Rng>(
     max_nodes: Sample,
     max_features: Sample,
     attention: Option<&AttentionVars>,
+    embedding_dropout: Dropout,
     weighted_neighbor_sampling: bool,
     weighted_neighbor_averaging: bool,
     rng: &mut R
@@ -494,6 +576,7 @@ fn reconstruct_node_embedding<G: CGraph, R: Rng>(
         feature_embeddings,
         max_features,
         attention,
+        embedding_dropout,
         rng)
 }
 
@@ -501,19 +584,29 @@ fn reconstruct_node_embedding<G: CGraph, R: Rng>(
 /// weighted by its nodes' weights); attention pools each node from its own features and takes
 /// the nodes' weighted mean.  Either way every feature is one autograd leaf, in the returned
 /// map, however many nodes share it.
+///
+/// `embedding_dropout` is the averaged model's (attention's is in its `AttentionVars`): every
+/// occurrence of a feature gets its own mask over its embedding's coordinates, and the mean's
+/// denominator stays the sum of the weights.
 fn construct_from_multiple_nodes<I: Iterator<Item=(NodeID, f32)>, R: Rng>(
     nodes: I,
     feature_store: &FeatureStore,
     feature_embeddings: &EmbeddingStore,
     max_features: Sample,
     attention: Option<&AttentionVars>,
+    embedding_dropout: Dropout,
     rng: &mut R,
 ) -> (NodeCounts, ANode) {
     let mut feature_map = HashMap::new();
     let mut pooled = Vec::new();
+    // With dropout, each feature's weight per coordinate: the sum over its occurrences of the
+    // occurrence's weight times its mask.  The feature stays one leaf.
+    let mut dropped: Option<HashMap<usize, Vec<f32>>> =
+        (attention.is_none() && embedding_dropout.is_active()).then(HashMap::new);
+    let mut mask = vec![0f32; if dropped.is_some() { feature_embeddings.dims() } else { 0 }];
     for (node, weight) in nodes {
-        let chosen = collect_embeddings_from_node(node, weight, feature_store,
-                                     feature_embeddings, 
+        let (chosen, feature_weight) = collect_embeddings_from_node(node, weight, feature_store,
+                                     feature_embeddings,
                                      &mut feature_map,
                                      max_features,
                                      rng);
@@ -522,12 +615,25 @@ fn construct_from_multiple_nodes<I: Iterator<Item=(NodeID, f32)>, R: Rng>(
             let tokens: Vec<(ANode, f32)> = chosen.iter()
                 .map(|f| (feature_map[f].0.clone(), 1f32))
                 .collect();
-            pooled.push((attention_pool(&tokens, vars), weight));
+            pooled.push((attention_pool_dropout(&tokens, vars, rng), weight));
+        } else if let Some(dropped) = dropped.as_mut() {
+            for feat in chosen.iter() {
+                embedding_dropout.fill_mask(&mut mask, rng);
+                let weights = dropped.entry(*feat).or_insert_with(|| vec![0f32; mask.len()]);
+                weights.iter_mut().zip(mask.iter()).for_each(|(w, m)| *w += feature_weight * m);
+            }
         }
     }
 
     let mean = if attention.is_some() {
         mean_embeddings(pooled.iter())
+    } else if let Some(mut dropped) = dropped {
+        let mut n = 0f32;
+        let terms: Vec<ANode> = feature_map.iter().map(|(feat, (emb, count))| {
+            n += *count;
+            emb * Constant::new(dropped.remove(feat).expect("every pooled feature has its weights"))
+        }).collect();
+        terms.sum_all() / n
     } else {
         mean_embeddings(feature_map.values())
     };
@@ -557,6 +663,7 @@ mod model_tests {
     use rand_xorshift::XorShiftRng;
     use crate::distance::Distance;
     use crate::graph::{CSR, CumCSR};
+    use crate::algos::ep::attention::AttentionWeights;
 
     fn store_with_four_features() -> (FeatureStore, EmbeddingStore) {
         let mut fs = FeatureStore::new(1);
@@ -616,7 +723,7 @@ mod model_tests {
         let trials = 2000;
         let heavy_picks = (0..trials).filter(|seed| {
             let mut rng = XorShiftRng::seed_from_u64(*seed);
-            let (counts, _) = model.reconstruct_node_embedding(&(), &graph, 0, &fs, &es, &mut rng);
+            let (counts, _) = model.reconstruct_node_embedding(&model.params(Mode::Evaluate), &graph, 0, &fs, &es, &mut rng);
             assert_eq!(counts.len(), 1);
             counts.contains_key(&heavy)
         }).count();
@@ -635,12 +742,173 @@ mod model_tests {
 
         for seed in 0..50 {
             let mut rng = XorShiftRng::seed_from_u64(seed);
-            let (counts, _) = model.reconstruct_node_embedding(&(), &graph, 0, &fs, &es, &mut rng);
+            let (counts, _) = model.reconstruct_node_embedding(&model.params(Mode::Evaluate), &graph, 0, &fs, &es, &mut rng);
             let weights: Vec<f32> = counts.values().map(|(_, w)| *w).collect();
             assert_eq!(weights.len(), 2);
             assert!((weights[0] - weights[1]).abs() < 1e-6,
                     "seed {}: sampled neighbors weighted {:?}", seed, weights);
         }
+    }
+
+    #[test]
+    fn test_dropout_rates_and_masks() {
+        for bad in [-0.1f32, 1.0, 1.5, f32::NAN] {
+            assert!(Dropout::new(bad).is_err(), "{}", bad);
+        }
+        assert!(!Dropout::new(0.).unwrap().is_active() && Dropout::new(0.5).unwrap().is_active());
+        let p = Dropout::new(0.25).unwrap();
+        assert_eq!((p.in_mode(Mode::Train), p.in_mode(Mode::Evaluate)), (p, Dropout::NONE));
+        let mut rng = XorShiftRng::seed_from_u64(4);
+        let mut mask = vec![0f32; 40_000];
+        p.fill_mask(&mut mask, &mut rng);
+        assert!(mask.iter().all(|m| *m == 0. || (*m - 1. / 0.75).abs() < 1e-6));
+        let dropped = mask.iter().filter(|m| **m == 0.).count() as f32 / mask.len() as f32;
+        assert!((dropped - 0.25).abs() < 0.01, "{}", dropped);
+    }
+
+    /// One node with two features, and a neighbour sharing one of them, with distinct embeddings.
+    fn dropout_fixture() -> (CumCSR, FeatureStore, EmbeddingStore) {
+        let graph = CumCSR::convert(CSR::construct_from_edges(
+            vec![(0, 1, 1.), (0, 2, 1.), (1, 0, 1.), (2, 0, 1.)], false));
+        let mut fs = FeatureStore::new(graph.len());
+        fs.set_features(0, ["a", "b"].iter().map(|f| ("f", *f)));
+        fs.set_features(1, ["b", "c"].iter().map(|f| ("f", *f)));
+        fs.set_features(2, ["b"].iter().map(|f| ("f", *f)));
+        let mut es = EmbeddingStore::new(fs.num_features(), 4, Distance::Cosine);
+        for f in 0..fs.num_features() {
+            es.get_embedding_mut(f).iter_mut().enumerate().for_each(|(d, e)| *e = 1. + f as f32 + 0.1 * d as f32);
+        }
+        (graph, fs, es)
+    }
+
+    /// Embedding dropout in the averaged model: every occurrence of a feature has its own mask
+    /// (kept coordinates scaled by 1 / (1 - p), the mean's denominator unchanged), so the
+    /// expected embedding is the undropped one; evaluating is deterministic and identical to a
+    /// model without dropout.
+    #[test]
+    fn test_embedding_dropout_in_the_averaged_model() {
+        let (graph, fs, es) = dropout_fixture();
+        let plain = AveragedFeatureModel::new(Sample::All, Sample::All, false, false);
+        let model = AveragedFeatureModel::new(Sample::All, Sample::All, false, false)
+            .with_embedding_dropout(Dropout::new(0.5).unwrap());
+        let mut rng = XorShiftRng::seed_from_u64(1);
+        let exact = plain.construct_node_embedding(&plain.params(Mode::Train), 0, 1., &fs, &es, &mut rng).1.value();
+        let close = |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(p, q)| (p - q).abs() < 1e-5);
+        assert!(close(&exact, &[1.5, 1.6, 1.7, 1.8]), "{:?}", exact);
+
+        // Evaluating: no dropout, the same values, and the same draws as a model without it.
+        let eval = model.params(Mode::Evaluate);
+        let mut a = XorShiftRng::seed_from_u64(9);
+        assert!(close(&model.construct_node_embedding(&eval, 0, 1., &fs, &es, &mut a).1.value(), &exact));
+        let mut b = XorShiftRng::seed_from_u64(9);
+        plain.construct_node_embedding(&plain.params(Mode::Train), 0, 1., &fs, &es, &mut b);
+        assert_eq!(a.gen::<u64>(), b.gen::<u64>());
+
+        // Training: each coordinate is (m_a x_a + m_b x_b) / 2 with masks in {0, 2}.
+        let train = model.params(Mode::Train);
+        let (a, b) = (es.get_embedding(0).to_vec(), es.get_embedding(1).to_vec());
+        let trials = 4000;
+        let mut mean = vec![0f32; 4];
+        let mut outcomes = [0usize; 4];
+        for _ in 0..trials {
+            let (vars, emb) = model.construct_node_embedding(&train, 0, 1., &fs, &es, &mut rng);
+            assert_eq!(vars.len(), 2, "each feature is still one leaf");
+            for (d, v) in emb.value().iter().enumerate() {
+                let options = [0., a[d], b[d], a[d] + b[d]];
+                let which = options.iter().position(|o| (o - v).abs() < 1e-5).expect("a masked sum over 2");
+                if d == 0 { outcomes[which] += 1; }
+                mean[d] += v / trials as f32;
+            }
+        }
+        assert!(mean.iter().zip(exact.iter()).all(|(m, e)| (m - e).abs() < 0.08), "{:?} vs {:?}", mean, exact);
+        assert!(outcomes.iter().all(|c| (*c as f32 / trials as f32 - 0.25).abs() < 0.03), "{:?}", outcomes);
+
+        // A reconstruction pools three tokens: b and c from node 1, b again from node 2.  Each
+        // occurrence of b has its own mask, so b's weight is 0, 2 or 4 over the 3 tokens.
+        let mut weights = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let (vars, emb) = model.reconstruct_node_embedding(&train, &graph, 0, &fs, &es, &mut rng);
+            let mut graph = Graph::new();
+            graph.backward(&emb.slice(0, 1));
+            // d mean_0 / d b_0 = (sum of b's occurrence masks) / 3.
+            weights.insert((graph.get_grad(&vars[&1].0).unwrap()[0] * 3.).round() as i32);
+        }
+        assert_eq!(weights.into_iter().collect::<Vec<_>>(), vec![0, 2, 4]);
+        let eval_rec = model.reconstruct_node_embedding(&eval, &graph, 0, &fs, &es, &mut rng).1.value();
+        let plain_rec = plain.reconstruct_node_embedding(&plain.params(Mode::Train), &graph, 0, &fs, &es, &mut rng).1.value();
+        assert!(close(&eval_rec, &plain_rec));
+    }
+
+    /// In the attention model embedding dropout masks the tokens only where they enter the mean
+    /// (the projections read them undropped) and attention dropout the added term; evaluating
+    /// applies neither.
+    #[test]
+    fn test_dropout_in_the_attention_model() {
+        let (_, fs, es) = dropout_fixture();
+        let mut rng = XorShiftRng::seed_from_u64(3);
+        let weights = {
+            let w = AttentionWeights::init(4, 2, &mut rng).unwrap();
+            let out = (0..w.out().len()).map(|_| rng.gen::<f32>() - 0.5).collect();
+            AttentionWeights::new(4, 2, w.head_dims(), w.qkv().to_vec(), out).unwrap()
+        };
+        let build = |embedding: f32, attention: f32| {
+            let m = AttentionFeatureModel::new(2, Sample::All, Sample::All, false, false).unwrap()
+                .with_dropout(Dropout::new(embedding).unwrap(), Dropout::new(attention).unwrap());
+            m.warm_start(weights.clone()).unwrap();
+            m
+        };
+        let plain = build(0., 0.);
+        let exact = plain.construct_node_embedding(&plain.params(Mode::Train), 0, 1., &fs, &es, &mut rng).1.value();
+        let mean: Vec<f32> = (0..4).map(|d| (es.get_embedding(0)[d] + es.get_embedding(1)[d]) / 2.).collect();
+        let added: Vec<f32> = exact.iter().zip(mean.iter()).map(|(e, m)| e - m).collect();
+        assert!(added.iter().all(|a| a.abs() > 1e-3), "the attention term is non-zero: {:?}", added);
+
+        for model in [build(0.5, 0.), build(0., 0.5), build(0.3, 0.3)] {
+            let eval = model.construct_node_embedding(&model.params(Mode::Evaluate), 0, 1., &fs, &es, &mut rng).1.value();
+            assert!(eval.iter().zip(exact.iter()).all(|(p, q)| (p - q).abs() < 1e-5));
+        }
+
+        // Attention dropout: the added term is zero or doubled, coordinate by coordinate.
+        let model = build(0., 0.5);
+        let params = model.params(Mode::Train);
+        let (mut zeroed, trials) = (0usize, 2000);
+        for _ in 0..trials {
+            let got = model.construct_node_embedding(&params, 0, 1., &fs, &es, &mut rng).1.value();
+            for d in 0..4 {
+                let term = got[d] - mean[d];
+                assert!(term.abs() < 1e-4 || (term - 2. * added[d]).abs() < 1e-4, "{} vs {}", term, added[d]);
+                if term.abs() < 1e-4 { zeroed += 1; }
+            }
+        }
+        assert!((zeroed as f32 / (4 * trials) as f32 - 0.5).abs() < 0.03);
+
+        // Embedding dropout: the attention term is untouched (it reads the undropped tokens),
+        // the mean term is a masked sum of the two tokens.
+        let model = build(0.5, 0.);
+        let params = model.params(Mode::Train);
+        let (a, b) = (es.get_embedding(0).to_vec(), es.get_embedding(1).to_vec());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let got = model.construct_node_embedding(&params, 0, 1., &fs, &es, &mut rng).1.value();
+            for d in 0..4 {
+                let term = got[d] - added[d];
+                let which = [0., a[d], b[d], a[d] + b[d]].iter().position(|o| (o - term).abs() < 1e-4)
+                    .expect("the mean term is a masked sum");
+                seen.insert(which);
+            }
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    /// Dropout on a FeatureModel: attention dropout needs attention.
+    #[test]
+    fn test_feature_model_dropout() {
+        let p = Dropout::new(0.2).unwrap();
+        let averaged = || FeatureModel::new(None, Sample::All, Sample::All, false, false).unwrap();
+        assert!(averaged().with_dropout(p, Dropout::NONE).is_ok());
+        assert!(averaged().with_dropout(p, p).is_err());
+        let attention = FeatureModel::new(Some(2), Sample::All, Sample::All, false, false).unwrap();
+        assert!(attention.with_dropout(p, p).is_ok());
     }
 
     /// When the whole neighborhood is used there is nothing to sample, so weighted averaging
@@ -651,7 +919,7 @@ mod model_tests {
         for wns in [false, true] {
             let model = AveragedFeatureModel::new(Sample::All, Sample::All, wns, true);
             let mut rng = XorShiftRng::seed_from_u64(0);
-            let (counts, _) = model.reconstruct_node_embedding(&(), &graph, 0, &fs, &es, &mut rng);
+            let (counts, _) = model.reconstruct_node_embedding(&model.params(Mode::Evaluate), &graph, 0, &fs, &es, &mut rng);
             let w = |node| counts[&feature_of(&fs, node)].1;
             assert!((w(1) / w(2) - 98.).abs() < 1e-3, "wns={}: {} vs {}", wns, w(1), w(2));
             assert!((w(2) - w(3)).abs() < 1e-6);

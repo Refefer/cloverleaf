@@ -1391,8 +1391,53 @@
   "ValueError"
  ],
  "ep mismatched warm untouched": 8,
- "pprrank": [
+ "ep listnet": [
   8,
   62
+ ],
+ "ep listnet repr": "EPLoss.listnet(temperature=0.5, lists=PprLists(k=5, walks=5, steps=0.3, beta=0.8, compression=1, other_type_only=False), negatives=Negatives.sampled(2), passive=True, sample=None)",
+ "ep settings": {
+  "alpha": 0.9,
+  "loss": {
+   "type": "margin",
+   "gamma": 1.0,
+   "negatives": 1
+  },
+  "batch_size": 50,
+  "dims": 8,
+  "passes": 2,
+  "seed": 1,
+  "max_nodes": null,
+  "weighted_neighbor_sampling": false,
+  "weighted_neighbor_averaging": false,
+  "max_features": null,
+  "loss_weighting": null,
+  "valid_pct": 0.0,
+  "hard_negatives": 0,
+  "nearest_negatives": null,
+  "negative_pool": null,
+  "negative_types": null,
+  "attention_heads": null,
+  "dense_alpha": 0.001,
+  "noise": 0.0,
+  "optimizer": {
+   "type": "adam"
+  },
+  "lr_schedule": "cosine",
+  "init": "unit",
+  "update_frequency": "batch",
+  "geometry": "euclidean",
+  "curvature": null,
+  "max_tangent_norm": null,
+  "embedding_dropout": 0.0,
+  "attention_dropout": 0.0
+ },
+ "optimizers": [
+  "Optimizer.rowwise_adam()",
+  "Optimizer.rowwise_adagrad()"
+ ],
+ "ppr rank learner": [
+  "raised",
+  "AttributeError"
  ]
 }

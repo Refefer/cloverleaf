@@ -277,14 +277,18 @@ impl Default for FeatureNamespace {
 /// Discrete features for named nodes: a [`FeatureStore`] indexed by the ids of a node [`Vocab`].
 pub struct FeatureSet {
     pub(crate) vocab: Arc<Vocab>,
-    pub(crate) features: FeatureStore
+    pub(crate) features: FeatureStore,
+    /// The shared namespace features were loaded under, when they were loaded with
+    /// [`FeatureNamespace::node_type_and_shared`]: the node-type features are then offsets from
+    /// the shared ones (see [`is_offset`](FeatureSet::is_offset)).
+    shared_namespace: Option<String>
 }
 
 impl FeatureSet {
     /// An empty feature set for every node in `vocab`.
     pub fn new(vocab: Arc<Vocab>) -> Self {
         let features = FeatureStore::new(vocab.len());
-        FeatureSet { vocab, features }
+        FeatureSet { vocab, features, shared_namespace: None }
     }
 
     /// An empty feature set for the graph's nodes.
@@ -316,6 +320,7 @@ impl FeatureSet {
             if self.vocab.has_node_type_named(shared) {
                 return Err(FeatureFileError::SharedNamespaceClash(shared.to_string()))
             }
+            self.shared_namespace = Some(shared.to_string());
         }
         let reader = open_file_for_reading(path).map_err(FeatureFileError::Io)?;
         for (i, line) in reader.lines().enumerate() {
@@ -355,7 +360,8 @@ impl FeatureSet {
 
     /// A copy without the features that occur fewer than `count` times.
     pub fn prune_min_count(&self, count: usize) -> Self {
-        FeatureSet { vocab: self.vocab.clone(), features: self.features.prune_min_count(count) }
+        FeatureSet { vocab: self.vocab.clone(), features: self.features.prune_min_count(count),
+                     shared_namespace: self.shared_namespace.clone() }
     }
 
     /// Gives every node without features a feature of its own, as embedding requires.
@@ -397,6 +403,35 @@ impl FeatureSet {
         ensure_aligned(&graph.vocab, &self.vocab, "Graph and FeatureSet")?;
         propagate_features(graph.graph(), &mut self.features, max_iters, k, threshold);
         Ok(())
+    }
+
+    /// The shared namespace the features were loaded under
+    /// ([`FeatureNamespace::node_type_and_shared`]), if they were.
+    pub fn shared_namespace(&self) -> Option<&str> {
+        self.shared_namespace.as_deref()
+    }
+
+    /// Whether a feature is an offset from a shared feature: the features were loaded under a
+    /// shared namespace and this one's type is a node type, so its token also has a feature in
+    /// the shared namespace.  Offsets start training at zero, so a token's node-type features
+    /// start out identical to its shared one and drift apart only as training needs.  The
+    /// feature [`fill_missing_nodes`](Self::fill_missing_nodes) gives a featureless node (type
+    /// "node", named by the node's id, and its only feature) is never an offset.
+    pub fn is_offset(&self, feature_id: usize) -> bool {
+        if self.shared_namespace.is_none() {
+            return false
+        }
+        let Some((namespace, name)) = self.features.get_vocab().get_name(feature_id) else {
+            return false
+        };
+        if !self.vocab.has_node_type_named(namespace.as_str()) {
+            return false
+        }
+        let fallback = namespace.as_str() == "node" && name.parse::<usize>().ok()
+            .filter(|node| *node < self.features.num_nodes())
+            .map(|node| self.features.get_features(node) == [feature_id])
+            .unwrap_or(false);
+        !fallback
     }
 
     /// The `(feature type, feature name)` of the feature with id `feature_id`, if there is one.
@@ -507,6 +542,47 @@ mod feature_set_tests {
         let clash = FeatureNamespace::node_type_and_shared("p").unwrap();
         assert!(matches!(two_type_set("q\ta\tred\n", &clash, false, "clash"),
                          Err(FeatureFileError::SharedNamespaceClash(ns)) if ns == "p"));
+    }
+
+    /// Under a shared namespace the node-type features are offsets, the shared ones and a
+    /// featureless node's own feature aren't; without one nothing is.
+    #[test]
+    fn test_offsets_are_the_node_type_features_of_a_shared_load() {
+        let ns = FeatureNamespace::node_type_and_shared("w").unwrap();
+        let mut fs = two_type_set("q\ta\tred\np\tb\tred shoe\n", &ns, true, "offsets").unwrap();
+        assert_eq!(fs.shared_namespace(), Some("w"));
+        fs.fill_missing_nodes();
+        let offsets: Vec<(String, String)> = (0..fs.num_features()).filter(|f| fs.is_offset(*f))
+            .map(|f| fs.feature_name(f).unwrap()).collect();
+        assert_eq!(offsets, pairs(&[("q", "red"), ("p", "red"), ("p", "shoe")]));
+        assert_eq!(fs.feature_name(5).unwrap(), ("node".to_string(), "2".to_string()));
+        assert!(!fs.is_offset(5) && !fs.is_offset(99));
+        // Pruning keeps the namespace: what is left of the node-type features are still offsets.
+        assert_eq!(fs.prune_min_count(1).shared_namespace(), Some("w"));
+
+        let plain = two_type_set("q\ta\tred\n", &FeatureNamespace::node_type(), true, "no-offsets").unwrap();
+        assert_eq!(plain.shared_namespace(), None);
+        assert!(!plain.is_offset(0));
+    }
+
+    /// A node type called "node": a featureless node's own ("node", id) feature is not an
+    /// offset, while that type's real features are.
+    #[test]
+    fn test_fallback_features_are_not_offsets() {
+        let mut vocab = Vocab::new();
+        vocab.get_or_insert("node", "a");
+        vocab.get_or_insert("node", "b");
+        let mut fs = FeatureSet::new(Arc::new(vocab));
+        let path = std::env::temp_dir().join(format!("cloverleaf-fs-{}-fallback", std::process::id()));
+        std::fs::write(&path, "node\ta\tred\n").unwrap();
+        let res = fs.load_into(path.to_str().unwrap(), &FeatureNamespace::node_type_and_shared("w").unwrap());
+        std::fs::remove_file(&path).unwrap();
+        res.unwrap();
+        fs.fill_missing_nodes();
+        let names: Vec<_> = (0..fs.num_features()).map(|f| (fs.feature_name(f).unwrap(), fs.is_offset(f))).collect();
+        assert_eq!(names, vec![(("node".to_string(), "red".to_string()), true),
+                               (("w".to_string(), "red".to_string()), false),
+                               (("node".to_string(), "1".to_string()), false)]);
     }
 
     /// Flat arrays: offsets per node and feature ids in stored order; filled-in nodes included.
