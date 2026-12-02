@@ -36,7 +36,7 @@ use crate::algos::ep::attention::AttentionWeights;
 use crate::algos::ep::{EmbeddingPropagation,LossWeighting as EPLW,LearningRateSchedule,EmbeddingInit,UpdateFrequency};
 use crate::algos::ep::loss::{Loss, Negatives as CoreNegatives, ListSample as CoreListSample, ListObjective};
 use crate::algos::ep::model::{Dropout, FeatureModel};
-use crate::algos::ep::negatives::{HardNegatives, NearestNegatives, NegativeTypes};
+use crate::algos::ep::negatives::{HardNegatives, NearestNegatives, NegativeTypes, RandomNegativeSource};
 use crate::algos::feat_propagation::{DEFAULT_THRESHOLD as PROPAGATION_THRESHOLD, DEFAULT_MAX_ITERS as PROPAGATION_MAX_ITERS};
 use crate::algos::graph_ann::{GraphAnn as CoreGraphAnn, GRAPH_ANN_SEED};
 use crate::algos::grwr::{Steps as GSteps,GuidedRWR};
@@ -1999,12 +1999,12 @@ struct ModelSettings {
 
 /// The keys of an EmbeddingPropagator's settings: its constructor's keywords, without the
 /// progress indicator.
-const SETTINGS_KEYS: [&str; 28] = [
+const SETTINGS_KEYS: [&str; 29] = [
     "alpha", "loss", "batch_size", "dims", "passes", "seed", "max_nodes", "weighted_neighbor_sampling",
     "weighted_neighbor_averaging", "max_features", "loss_weighting", "valid_pct", "hard_negatives",
-    "nearest_negatives", "negative_pool", "negative_types", "attention_heads", "dense_alpha", "noise",
-    "optimizer", "lr_schedule", "init", "update_frequency", "geometry", "curvature", "max_tangent_norm",
-    "embedding_dropout", "attention_dropout"];
+    "nearest_negatives", "negative_pool", "random_negatives_from_pool", "negative_types", "attention_heads",
+    "dense_alpha", "noise", "optimizer", "lr_schedule", "init", "update_frequency", "geometry", "curvature",
+    "max_tangent_norm", "embedding_dropout", "attention_dropout"];
 
 /// A wrapper for model types
 
@@ -2084,6 +2084,14 @@ impl EmbeddingPropagator {
     ///
     ///    negative_pool : Int - Optional
     ///        Candidate nodes embedded per batch for nearest_negatives.  Default is 2048.
+    ///
+    ///    random_negatives_from_pool : Bool - Optional
+    ///        With nearest_negatives: each node draws the loss's random negatives from the batch's
+    ///        pool (the candidates it may use, uniformly and with replacement) rather than from
+    ///        the whole graph, and every candidate the batch uses, as a random or a nearest
+    ///        negative, is embedded once for the whole batch.  Much cheaper on the GPU trainer;
+    ///        a node's negatives are then no longer independent of the other nodes'.  Default is
+    ///        False.
     ///
     ///    negative_types : String - Optional
     ///        Which node types each node type's negatives may be, as
@@ -2179,7 +2187,7 @@ impl EmbeddingPropagator {
     ///
     ///
     #[new]
-    #[pyo3(signature = (alpha=None, loss=None, batch_size=None, dims=None, passes=None, seed=None, max_nodes=None, weighted_neighbor_sampling=None, weighted_neighbor_averaging=None, max_features=None, loss_weighting=None, valid_pct=None, hard_negatives=None, nearest_negatives=None, negative_pool=None, negative_types=None, indicator=None, attention_heads=None, dense_alpha=None, noise=None, optimizer=None, lr_schedule=None, init=None, update_frequency=None, geometry=None, curvature=None, max_tangent_norm=None, embedding_dropout=None, attention_dropout=None))]
+    #[pyo3(signature = (alpha=None, loss=None, batch_size=None, dims=None, passes=None, seed=None, max_nodes=None, weighted_neighbor_sampling=None, weighted_neighbor_averaging=None, max_features=None, loss_weighting=None, valid_pct=None, hard_negatives=None, nearest_negatives=None, negative_pool=None, random_negatives_from_pool=None, negative_types=None, indicator=None, attention_heads=None, dense_alpha=None, noise=None, optimizer=None, lr_schedule=None, init=None, update_frequency=None, geometry=None, curvature=None, max_tangent_norm=None, embedding_dropout=None, attention_dropout=None))]
     pub fn new(
         // Learning rate
         alpha: Option<f32>, 
@@ -2224,6 +2232,9 @@ impl EmbeddingPropagator {
         // Nearest-in-pool hard negatives, and the per-batch pool they're drawn from
         nearest_negatives: Option<usize>,
         negative_pool: Option<usize>,
+
+        // With nearest_negatives: random negatives from that pool too, each slot embedded once
+        random_negatives_from_pool: Option<bool>,
 
         // Node types each anchor type's negatives may be: "query=product;product=query"
         negative_types: Option<String>,
@@ -2275,11 +2286,18 @@ impl EmbeddingPropagator {
             (Some(_), Some(_)) => return Err(PyValueError::new_err(
                 "hard_negatives (random walks) and nearest_negatives can't be combined")),
             (Some(n), None) => HardNegatives::RandomWalk(n),
-            (None, Some(k)) => HardNegatives::Nearest(NearestNegatives::new(k, negative_pool.unwrap_or(2048))?),
+            (None, Some(k)) => {
+                let random = if random_negatives_from_pool.unwrap_or(false) { RandomNegativeSource::Pool }
+                             else { RandomNegativeSource::Graph };
+                HardNegatives::Nearest(NearestNegatives::new(k, negative_pool.unwrap_or(2048))?.with_random(random))
+            },
             (None, None) if negative_pool.is_some() => return Err(PyValueError::new_err(
                 "negative_pool applies only with nearest_negatives")),
             (None, None) => d.hard_negatives
         };
+        if random_negatives_from_pool == Some(true) && !matches!(hard, HardNegatives::Nearest(_)) {
+            return Err(PyValueError::new_err("random_negatives_from_pool applies only with nearest_negatives"))
+        }
         let negative_types = negative_types.map(|t| t.parse::<NegativeTypes>()).transpose()?;
         let ep = EmbeddingPropagation {
             alpha: alpha.unwrap_or(d.alpha),
@@ -2377,6 +2395,8 @@ impl EmbeddingPropagator {
         d.set_item("hard_negatives", walks)?;
         d.set_item("nearest_negatives", nearest.map(|n| n.k()))?;
         d.set_item("negative_pool", nearest.map(|n| n.pool()))?;
+        d.set_item("random_negatives_from_pool",
+                   nearest.map(|n| n.random() == RandomNegativeSource::Pool).unwrap_or(false))?;
         d.set_item("negative_types", ep.negative_types.as_ref().map(|t| t.to_string()))?;
         d.set_item("attention_heads", m.attention_heads)?;
         d.set_item("dense_alpha", short(ep.dense_alpha))?;
@@ -2475,7 +2495,8 @@ impl EmbeddingPropagator {
             f.float("alpha")?, loss, f.int("batch_size")?, f.int("dims")?, f.int("passes")?, f.seed("seed")?,
             f.float("max_nodes")?, f.boolean("weighted_neighbor_sampling")?, f.boolean("weighted_neighbor_averaging")?,
             f.float("max_features")?, loss_weighting, f.float("valid_pct")?, f.int("hard_negatives")?,
-            f.int("nearest_negatives")?, f.int("negative_pool")?, f.string("negative_types")?, indicator,
+            f.int("nearest_negatives")?, f.int("negative_pool")?, f.boolean("random_negatives_from_pool")?,
+            f.string("negative_types")?, indicator,
             f.int("attention_heads")?, f.float("dense_alpha")?, f.float("noise")?, optimizer,
             f.string("lr_schedule")?, f.string("init")?, f.string("update_frequency")?, f.string("geometry")?,
             f.float("curvature")?, f.float("max_tangent_norm")?, f.float("embedding_dropout")?,

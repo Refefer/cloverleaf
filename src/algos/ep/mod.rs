@@ -621,11 +621,22 @@ impl EmbeddingPropagation {
         // h(u)
         let num_negs = self.loss.negatives();
         let mut negatives = Vec::with_capacity(num_negs + self.hard_negatives.extra());
-        
-        // Sample random negatives, then add the pool's nodes nearest the reconstruction
-        sampler.sample_negatives(graph, node, &mut negatives, num_negs, rng);
-        if let Some(pool) = pool {
-            pool.nearest(graph, node, &thv.value(), g, &mut negatives);
+        // Negatives that are slots of the batch's pool, each embedded from its slot's seed so
+        // the whole batch trains against one embedding of it.
+        let mut shared = Vec::new();
+
+        // Sample random negatives, from the graph or the pool, then add the pool's nodes nearest
+        // the reconstruction.
+        match pool {
+            Some(pool) if pool.supplies_random() => {
+                shared = pool.random(node, num_negs, rng);
+                shared.extend(pool.nearest(graph, node, &thv.value(), g));
+            },
+            Some(pool) => {
+                sampler.sample_negatives(graph, node, &mut negatives, num_negs, rng);
+                negatives.extend(pool.nearest(graph, node, &thv.value(), g).into_iter().map(|slot| slot.node));
+            },
+            None => sampler.sample_negatives(graph, node, &mut negatives, num_negs, rng)
         }
         // Every admissible node of the loss's pool.
         if let Some(pool) = batch.pool {
@@ -638,12 +649,18 @@ impl EmbeddingPropagation {
             negatives.retain(|n| *n != node && neighbours.binary_search(n).is_err());
         }
 
-        let mut vars = Vec::with_capacity(negatives.len() + 2);
+        let mut vars = Vec::with_capacity(negatives.len() + shared.len() + 2);
         vars.push(hv_vars);
         vars.push(thv_vars);
-        let mut hus = Vec::with_capacity(negatives.len());
+        let mut hus = Vec::with_capacity(negatives.len() + shared.len());
         negatives.into_iter().for_each(|neg_node| {
             let (hu_var, hu) = model.construct_node_embedding(params, neg_node, 1f32, features, &feature_embeddings, rng);
+            vars.push(hu_var);
+            hus.push(hu);
+        });
+        shared.into_iter().for_each(|slot| {
+            let mut slot_rng = XorShiftRng::seed_from_u64(slot.seed);
+            let (hu_var, hu) = model.construct_node_embedding(params, slot.node, 1f32, features, &feature_embeddings, &mut slot_rng);
             vars.push(hu_var);
             hus.push(hu);
         });
@@ -1133,45 +1150,47 @@ mod ep_tests {
         (graph, features)
     }
 
-    /// Cross-type random negatives with nearest hard negatives train in the Poincaré ball: each
-    /// query's nearest products are its own market's.
+    /// Cross-type random negatives, from the graph or the pool, with nearest hard negatives train
+    /// in the Poincaré ball: each query's nearest products are its own market's.
     #[test]
     fn test_typed_nearest_negatives_learn_in_the_ball() {
         use crate::geometry::{Curvature, PoincareBall};
-        use self::negatives::NearestNegatives;
-        let (graph, mut features) = two_markets();
-        let model = super::model::AveragedFeatureModel::new(Sample::All, Sample::All, false, false);
-        let ball = PoincareBall::new(Curvature::new(0.5).unwrap(), None).unwrap();
-        // Margin loss: on this toy, with only id features, StarSpace in the ball (on either
-        // trainer) doesn't separate the markets, while the margin loss does.
-        let ep = EmbeddingPropagation {
-            loss: Loss::MarginLoss(1., 2), geometry: Geometry::Poincare(ball),
-            hard_negatives: HardNegatives::Nearest(NearestNegatives::new(2, 16).unwrap()),
-            negative_types: Some("query=product;product=query".parse().unwrap()),
-            ..quick_ep(UpdateFrequency::Batch, 0.01, 60)
-        };
-        let embs = ep.learn_features(&graph, &mut features, None, &model).unwrap();
-        let point = |t: &str, n: String| {
-            let node = graph.node_id(t, &n).unwrap();
-            let mut v = embs.embeddings.get_embedding(features.store().get_features(node)[0]).to_vec();
-            ep.geometry.to_space(&mut v);
-            v
-        };
-        // Each query's 8 nearest products are its own community's.
-        let mut right = 0;
-        for c in 0..2 {
-            for q in 0..8 {
-                let x = point("query", format!("q{}-{}", c, q));
-                let mut d: Vec<(f32, usize)> = (0..2).flat_map(|cc| (0..8).map(move |p| (cc, p)))
-                    .map(|(cc, p)| (ep.geometry.distance(&x, &point("product", format!("p{}-{}", cc, p))), cc))
-                    .collect();
-                d.sort_by(|a, b| a.0.total_cmp(&b.0));
-                right += d[..8].iter().filter(|(_, cc)| *cc == c).count();
+        use self::negatives::{NearestNegatives, RandomNegativeSource};
+        for source in [RandomNegativeSource::Graph, RandomNegativeSource::Pool] {
+            let (graph, mut features) = two_markets();
+            let model = super::model::AveragedFeatureModel::new(Sample::All, Sample::All, false, false);
+            let ball = PoincareBall::new(Curvature::new(0.5).unwrap(), None).unwrap();
+            // Margin loss: on this toy, with only id features, StarSpace in the ball (on either
+            // trainer) doesn't separate the markets, while the margin loss does.
+            let ep = EmbeddingPropagation {
+                loss: Loss::MarginLoss(1., 2), geometry: Geometry::Poincare(ball),
+                hard_negatives: HardNegatives::Nearest(NearestNegatives::new(2, 16).unwrap().with_random(source)),
+                negative_types: Some("query=product;product=query".parse().unwrap()),
+                ..quick_ep(UpdateFrequency::Batch, 0.01, 60)
+            };
+            let embs = ep.learn_features(&graph, &mut features, None, &model).unwrap();
+            let point = |t: &str, n: String| {
+                let node = graph.node_id(t, &n).unwrap();
+                let mut v = embs.embeddings.get_embedding(features.store().get_features(node)[0]).to_vec();
+                ep.geometry.to_space(&mut v);
+                v
+            };
+            // Each query's 8 nearest products are its own community's.
+            let mut right = 0;
+            for c in 0..2 {
+                for q in 0..8 {
+                    let x = point("query", format!("q{}-{}", c, q));
+                    let mut d: Vec<(f32, usize)> = (0..2).flat_map(|cc| (0..8).map(move |p| (cc, p)))
+                        .map(|(cc, p)| (ep.geometry.distance(&x, &point("product", format!("p{}-{}", cc, p))), cc))
+                        .collect();
+                    d.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    right += d[..8].iter().filter(|(_, cc)| *cc == c).count();
+                }
             }
+            assert!(right >= 120, "{:?}: {} of 128 nearest products in the query's own market", source, right);
+            // Without node types, negative_types can't be resolved.
+            assert!(ep.learn(graph.graph(), features.store(), None, &model).is_err());
         }
-        assert!(right >= 120, "{} of 128 nearest products in the query's own market", right);
-        // Without node types, negative_types can't be resolved.
-        assert!(ep.learn(graph.graph(), features.store(), None, &model).is_err());
     }
 
     /// Mean cosine distance from node 1 to its own clique and to the other one.

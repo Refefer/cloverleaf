@@ -96,6 +96,9 @@ def bipartite(tmp_path):
     ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, curvature=0.3)),
     ("euclidean", 3, dict(negative_types="query=product;product=query")),
     ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, negative_types="query=product")),
+    ("euclidean", 2, dict(nearest_negatives=2, negative_pool=16, random_negatives_from_pool=True)),
+    ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, random_negatives_from_pool=True,
+                         negative_types="query=product;product=query", curvature=0.3)),
     ("euclidean", 3, dict(hard_negatives=2)),
 ])
 def test_mixed_and_typed_negatives_separate_the_groups(bipartite, geometry, negatives, kwargs):
@@ -116,6 +119,8 @@ def test_mixed_and_typed_negatives_separate_the_groups(bipartite, geometry, nega
     dict(negative_types="query=product", hard_negatives=1),               # walks ignore types
     dict(hard_negatives=1, nearest_negatives=1),
     dict(negative_pool=8),                                                 # only with nearest_negatives
+    dict(random_negatives_from_pool=True),                                 # likewise
+    dict(random_negatives_from_pool=True, hard_negatives=1),
     dict(nearest_negatives=4, negative_pool=2),
     dict(nearest_negatives=0),
     dict(nearest_negatives=2, loss=EPLoss.rank(0.5, 1)),                   # margin and StarSpace only
@@ -174,6 +179,77 @@ def test_nearest_negatives_are_masked_when_the_pool_runs_short(bipartite, monkey
     row = valid[q0, 2:].tolist()
     assert row == [True, False], "one eligible pool node, so one of the two slots is padding"
     assert neg[q0, 2].item() == other_group_product
+    assert torch.isfinite(per_node).all()
+
+
+def pooled_setup(bipartite, monkeypatch, pool, k, count=3, negative_types=None):
+    """One batch's reconstruction loss with random negatives from a fixed pool, recording every
+    embedding call, the negatives' vectors and the mask the loss got."""
+    cfg = Config(dims=8, loss=EPLoss.starspace(0.5, count), nearest_negatives=k, negative_pool=len(pool),
+                 random_negatives_from_pool=True, negative_types=negative_types, valid_pct=0.0, device="cpu")
+    model, _, _ = build(cfg, bipartite.num_features, torch.device("cpu"))
+    ctx = Context.build(bipartite, cfg)
+    monkeypatch.setattr(sampling, "draw_pool", lambda *a, **kw: torch.tensor(pool))
+    seen, embedded = {}, []
+    real, real_embed = losses.starspace, train_module._embed_nodes
+
+    def starspace(t, h, hu, gamma, space, valid=None):
+        seen["valid"], seen["hu"] = valid, hu
+        return real(t, h, hu, gamma, space, valid)
+
+    def embed(m, g, ids, *a, **kw):
+        out = real_embed(m, g, ids, *a, **kw)
+        embedded.append((ids.clone(), out))
+        return out
+    monkeypatch.setattr(losses, "starspace", starspace)
+    monkeypatch.setattr(train_module, "_embed_nodes", embed)
+    nodes = torch.arange(bipartite.num_nodes)
+    per_node, _ = train_module.reconstruction_loss(model, bipartite, nodes, cfg, torch.Generator().manual_seed(0), ctx)
+    # Two embeddings, both of the pool: one to choose the nearest, one for the loss.
+    assert [ids.tolist() for ids, _ in embedded] == [[pool], [pool]], "nothing but the pool is embedded as a negative"
+    slots = embedded[-1][1][0]
+    # Which slot each negative is: its vector is that slot's row of the one loss embedding.
+    match = (seen["hu"][:, :, None, :] == slots[None, None, :, :]).all(-1)
+    assert (match.sum(-1) >= 1).all(), "every negative is a row of the shared embedding"
+    return nodes, torch.tensor(pool)[match.float().argmax(-1)], seen["valid"], per_node
+
+
+def test_pooled_random_negatives_are_usable_pool_slots_embedded_once(bipartite, monkeypatch):
+    g = bipartite
+    nodes, neg, valid, per_node = pooled_setup(g, monkeypatch, list(range(g.num_nodes)), 2, count=3,
+                                               negative_types="query=product")
+    assert neg.shape == (g.num_nodes, 5) and valid.all(), "three random negatives, then two nearest"
+    random = neg[:, :3]
+    assert (random != nodes[:, None]).all(), "never the anchor itself"
+    is_query = torch.tensor([t == "query" for t in g.node_types])
+    assert torch.tensor([g.node_types[i] == "product" for i in random[is_query].flatten().tolist()]).all()
+    # Random negatives may be neighbours, as ones drawn from the graph may; nearest ones aren't.
+    keys = sampling.edge_keys(g)
+    assert not sampling.are_neighbours(keys, g.num_nodes, nodes, neg[:, 3:]).any()
+    assert torch.isfinite(per_node).all()
+
+
+def test_pooled_random_negatives_cover_the_usable_slots_evenly(bipartite):
+    usable = torch.tensor([[True, False, True, True], [False, False, False, True], [False] * 4])
+    picks, drew = sampling.pick_slots(usable, 3000, torch.Generator().manual_seed(1))
+    assert drew.tolist() == [True, True, False]
+    share = torch.bincount(picks[0], minlength=4) / 3000
+    assert share[1] == 0 and ((share[[0, 2, 3]] - 1 / 3).abs() < 0.03).all()
+    assert (picks[1] == 3).all()
+
+
+def test_pooled_random_negatives_are_masked_when_an_anchor_has_no_slot(bipartite, monkeypatch):
+    g = bipartite
+    q0, q1 = g.node_id("query", "q0_0"), g.node_id("query", "q0_1")
+    other_group_product = g.node_id("product", "p1_0")
+    # Queries and products may only draw products, and the pool holds one: every other node gets
+    # it as each of its random negatives.
+    nodes, neg, valid, per_node = pooled_setup(g, monkeypatch, [q0, other_group_product], 1, count=2,
+                                               negative_types="query=product;product=product")
+    assert valid[q0].tolist() == [True, True, True] and (neg[q0] == other_group_product).all()
+    assert valid[q1].tolist() == [True, True, True]
+    # The pool's only product has no slot it may use: itself is the only product.  All masked.
+    assert valid[other_group_product].tolist() == [False, False, False]
     assert torch.isfinite(per_node).all()
 
 

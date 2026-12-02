@@ -51,6 +51,10 @@ class Config:
                                      # pool nearest h~(v), other than v, its neighbours and
                                      # types it may not draw
     negative_pool: int | None = None  # nearest_negatives' pool size (2048)
+    random_negatives_from_pool: bool = False  # with nearest_negatives: each anchor's random
+                                     # negatives are slots of that pool too (ones it may use,
+                                     # uniformly, with replacement), and every slot is embedded
+                                     # once for the whole batch: far fewer embeddings per batch
     negative_types: str | None = None  # which node types each anchor type's negatives may be, as
                                      # "query=product;product=product,query"; anchor types left
                                      # out may draw any node
@@ -176,6 +180,8 @@ def check(cfg):
     if cfg.nearest_negatives is None:
         if cfg.negative_pool is not None:
             raise ValueError("negative_pool applies only with nearest_negatives")
+        if cfg.random_negatives_from_pool:
+            raise ValueError("random_negatives_from_pool applies only with nearest_negatives")
     else:
         if not 1 <= cfg.nearest_negatives <= negative_pool(cfg):
             raise ValueError(f"nearest hard negatives need 1 <= k <= pool, got k {cfg.nearest_negatives} "
@@ -375,26 +381,41 @@ def reconstruction_loss(model, graph, nodes, cfg, generator, ctx):
         return per_node, has_positive
 
     count = loss.negatives.n if isinstance(loss, spec.InfoNCE) else loss.negatives
-    if cfg.hard_negatives:
-        neg = sampling.walk_negatives(graph, ctx.keys, nodes, count, cfg.hard_negatives, generator)
-    else:
-        neg = sampling.random_negatives(graph, nodes, count, ctx.negative_types, generator)
     valid = None
-    if cfg.nearest_negatives is not None:
+    if cfg.nearest_negatives is None:
+        if cfg.hard_negatives:
+            neg = sampling.walk_negatives(graph, ctx.keys, nodes, count, cfg.hard_negatives, generator)
+        else:
+            neg = sampling.random_negatives(graph, nodes, count, ctx.negative_types, generator)
+        hu = _embed_nodes(model, graph, neg, cfg, generator)
+    else:
         # The pool nodes nearest the reconstruction, leaving out the anchor itself, its own
         # neighbours (the nearest nodes are often real neighbours, and pushing those away would
         # fight the positive term) and types it may not draw.  The pool is embedded without
-        # dropout to choose them; the chosen ones are embedded again for the loss.
+        # dropout to choose them.
         pool = sampling.draw_pool(graph, negative_pool(cfg), nodes.device, ctx.negative_types, generator)
+        unusable = _pool_exclusions(graph, ctx, nodes, pool, False)
+        if cfg.random_negatives_from_pool:
+            picks, drew = sampling.pick_slots(~unusable, count, generator)
+        else:
+            neg = sampling.random_negatives(graph, nodes, count, ctx.negative_types, generator)
         with torch.no_grad():
             d = space.pairwise_distance(t, _embed_nodes(model, graph, pool[None, :], cfg, generator, False)[0])
-            out = move(_pool_exclusions(graph, ctx, nodes, pool, True)) | ~torch.isfinite(d)
-            d = d.masked_fill(out, float("inf"))
+            neighbours = sampling.are_neighbours(ctx.keys, graph.num_nodes, nodes, pool[None, :].expand(len(nodes), -1))
+            d = d.masked_fill(move(unusable | neighbours) | ~torch.isfinite(d), float("inf"))
             nearest = d.topk(cfg.nearest_negatives, dim=1, largest=False)
-        hard = pool[nearest.indices.to(pool.device)]
-        valid = torch.cat([torch.ones(neg.shape, dtype=torch.bool, device=device), torch.isfinite(nearest.values)], 1)
-        neg = torch.cat([neg, hard.to(neg.dtype)], dim=1)
-    hu = _embed_nodes(model, graph, neg, cfg, generator)
+        found = torch.isfinite(nearest.values)
+        if cfg.random_negatives_from_pool:
+            # Every slot is embedded once for the loss, and each anchor's random and nearest
+            # negatives are rows of that one embedding.
+            slots = _embed_nodes(model, graph, pool[None, :], cfg, generator)[0]
+            hu = torch.cat([slots[move(picks)], slots[nearest.indices]], dim=1)
+            valid = torch.cat([move(drew)[:, None].expand(-1, count), found], dim=1)
+        else:
+            # Each anchor's negatives are embedded for it alone, the chosen pool nodes again.
+            neg = torch.cat([neg, pool[nearest.indices.to(pool.device)].to(neg.dtype)], dim=1)
+            hu = _embed_nodes(model, graph, neg, cfg, generator)
+            valid = torch.cat([torch.ones(len(nodes), count, dtype=torch.bool, device=device), found], dim=1)
     if isinstance(loss, spec.InfoNCE):
         exclude = neg == nodes[:, None]
         if loss.mask_neighbours:

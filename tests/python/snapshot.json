@@ -1416,6 +1416,7 @@
   "hard_negatives": 0,
   "nearest_negatives": null,
   "negative_pool": null,
+  "random_negatives_from_pool": false,
   "negative_types": null,
   "attention_heads": null,
   "dense_alpha": 0.001,
