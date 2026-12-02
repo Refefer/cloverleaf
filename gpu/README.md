@@ -62,7 +62,12 @@ one node type for another (items for queries, papers for authors), draw each sid
 from the other side (`negative_types`), which trains the ranking retrieval uses.  A few nearest
 negatives (`nearest_negatives`) alongside random ones sharpen the top of the ranking at some cost
 to recall; because margin losses average only violated margins, even one carries much of the
-gradient.
+gradient.  With nearest negatives, the random ones come from the same per-batch pool and each
+pool node is embedded once for the whole batch.  Negatives are then a small, fixed part of a step
+however large the batch.  `random_negatives_from_pool=False` (`--no-random-negatives-from-pool`)
+draws each anchor's own from the graph instead, which embeds `batch_size * negatives` more nodes:
+with thousands of anchors and several negatives each that can be a large part of a step.  Compare
+the two by a retrieval evaluation before choosing.
 
 **Geometry.**  Euclidean space (cosine) suits graphs without a strong hierarchy.  On graphs with
 a hierarchy or a heavily skewed popularity (a few hubs, a long tail of rare nodes), the Poincaré
@@ -166,7 +171,9 @@ What is the same, by definition:
   weights the rest by edge weight.  Random negatives are drawn per anchor from every other node,
   or with `negative_types` an allowed type uniformly and then one of its nodes.
   `nearest_negatives` adds the nearest nodes of a per-batch pool (`negative_pool`), other than
-  the anchor, its neighbours and types it may not draw; `hard_negatives` replaces up to that
+  the anchor, its neighbours and types it may not draw; the random negatives are then slots
+  of that pool too (ones the anchor may use, uniformly and with replacement), every slot embedded
+  once for the batch, unless `random_negatives_from_pool` is False.  `hard_negatives` replaces up to that
   many random negatives with nodes found by short random walks.
 * **Losses.**  `EPLoss.margin`, `starspace`, `rank`, `rankspace`, `contrastive`, `ppr`,
   `infonce` and the listwise `listnet`, `listmle`, `approxndcg` and `lambdarank`, each averaging

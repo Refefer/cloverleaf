@@ -2,7 +2,8 @@
 //! restricting each anchor's negatives by node type ([`NegativeTypes`]) and hard negatives
 //! ([`HardNegatives`]), either from random walks or the nearest nodes in a per-batch pool.
 //!
-//! These match the GPU trainer's `negative_types`, `hard_negatives` and `negative_pool` options.
+//! These match the GPU trainer's `negative_types`, `hard_negatives`, `nearest_negatives`,
+//! `negative_pool` and `random_negatives_from_pool` options.
 //! `NegativePool` is the per-batch pool the InfoNCE and listwise losses score every node of
 //! ([`Negatives::Pool`](super::loss::Negatives)).
 use std::fmt;
@@ -72,26 +73,53 @@ impl fmt::Display for NegativeTypes {
 /// [`NegativeTypes`]), embeds them, and each anchor adds the `k` pool nodes nearest its
 /// reconstruction, other than itself, its own neighbours (pushing those away would fight the
 /// positive term) and types it may not draw.  They are used alongside the loss's random
-/// negatives.
+/// negatives, which come from the whole graph or from the same pool ([`RandomNegativeSource`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NearestNegatives {
     k: usize,
-    pool: usize
+    pool: usize,
+    random: RandomNegativeSource
 }
 
 impl NearestNegatives {
-    /// `k` nearest of a `pool`-node pool per batch; needs 1 <= k <= pool.
+    /// `k` nearest of a `pool`-node pool per batch; needs 1 <= k <= pool.  Random negatives come
+    /// from the same pool.
     pub fn new(k: usize, pool: usize) -> Result<Self, Error> {
         if k == 0 || pool < k {
             return Err(Error::InvalidArgument(format!(
                 "nearest hard negatives need 1 <= k <= pool, got k {} and pool {}", k, pool)))
         }
-        Ok(NearestNegatives { k, pool })
+        Ok(NearestNegatives { k, pool, random: RandomNegativeSource::default() })
+    }
+
+    /// Where the loss's random negatives come from.
+    pub fn with_random(self, random: RandomNegativeSource) -> Self {
+        NearestNegatives { random, ..self }
     }
 
     pub fn k(&self) -> usize { self.k }
 
     pub fn pool(&self) -> usize { self.pool }
+
+    pub fn random(&self) -> RandomNegativeSource { self.random }
+}
+
+/// Where an anchor's random negatives come from when it also takes nearest hard negatives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RandomNegativeSource {
+    /// Each anchor draws its own from the whole graph (by type, with [`NegativeTypes`]), and
+    /// every negative is embedded for that anchor alone, from its own sample of the node's
+    /// features.
+    Graph,
+
+    /// Each anchor draws its own from the batch's pool: the slots it may use (not itself, and
+    /// of a type it may draw), uniformly and with replacement.  Every pool slot the batch uses,
+    /// as a random or a nearest negative, is embedded once for the whole batch, from one sample
+    /// of the node's features and one dropout mask.  A batch then embeds at most the pool's
+    /// nodes as negatives, however many anchors and negatives it has, which is much cheaper;
+    /// an anchor's negatives are no longer independent of the other anchors'.
+    #[default]
+    Pool
 }
 
 /// Hard negatives used alongside the loss's random negatives.
@@ -304,7 +332,20 @@ pub(crate) struct HardPool<'a, 'b> {
     /// The pool's embeddings in the model's space, row-major.
     embeddings: Vec<f32>,
     dims: usize,
+    /// The seed the pool was drawn with: each slot's shared embedding is seeded from it.
+    seed: u64,
+    random: RandomNegativeSource,
     types: Option<&'b TypedNodes<'a>>
+}
+
+/// A pool slot chosen as an anchor's negative: its node, and the seed of the slot's embedding
+/// for the loss.  Every anchor that embeds the node from that seed gets the same sampled
+/// features and dropout, so the batch trains against one embedding of the slot, as if it were
+/// embedded once and shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSlot {
+    pub(crate) node: NodeID,
+    pub(crate) seed: u64
 }
 
 impl <'a, 'b> HardPool<'a, 'b> {
@@ -325,8 +366,8 @@ impl <'a, 'b> HardPool<'a, 'b> {
         let nodes = draw_pool(nearest.pool, types, num_nodes, &mut rng);
         let rows: Vec<Vec<f32>> = nodes.par_iter().enumerate().map(|(i, node)| {
             let mut rng = XorShiftRng::seed_from_u64(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            // Without dropout: the pool only picks which nodes are nearest.  The chosen ones are
-            // embedded again for the loss, as any negative is.
+            // Without dropout: this embedding only picks which nodes are nearest.  The chosen
+            // ones are embedded again for the loss.
             let params = model.params(Mode::Evaluate);
             let (_, emb) = model.construct_node_embedding(&params, *node, 1f32, features, feature_embeddings, &mut rng);
             let mut v = emb.value().to_vec();
@@ -334,30 +375,54 @@ impl <'a, 'b> HardPool<'a, 'b> {
             v
         }).collect();
         let dims = rows.first().map(|r| r.len()).unwrap_or(0);
-        HardPool { k: nearest.k, nodes, embeddings: rows.concat(), dims, types }
+        HardPool { k: nearest.k, nodes, embeddings: rows.concat(), dims, seed, random: nearest.random, types }
     }
 
-    /// Appends the `k` pool nodes nearest `target` (an embedding in the space) to `out`: not
-    /// `anchor`, its neighbours, or types it may not draw.  Fewer when the pool has fewer.
-    pub(crate) fn nearest(&self, graph: &impl CGraph, anchor: NodeID, target: &[f32], geometry: &Geometry,
-                          out: &mut Vec<NodeID>) {
+    /// Whether the batch's random negatives come from this pool, every slot embedded once.
+    pub(crate) fn supplies_random(&self) -> bool {
+        self.random == RandomNegativeSource::Pool
+    }
+
+    /// `count` random negatives for `anchor` from the pool: slots it may use (not itself, and of
+    /// a type it may draw), uniformly and with replacement.  None when it may use no slot.
+    pub(crate) fn random<R: Rng>(&self, anchor: NodeID, count: usize, rng: &mut R) -> Vec<PoolSlot> {
+        let anchor_type = self.types.map(|t| (t, t.type_of(anchor)));
+        let usable: Vec<usize> = (0..self.nodes.len()).filter(|i| {
+            let node = self.nodes[*i];
+            node != anchor && anchor_type.map(|(t, at)| t.may_draw(at, t.type_of(node))).unwrap_or(true)
+        }).collect();
+        if usable.is_empty() { return Vec::new() }
+        let dist = Uniform::new(0, usable.len());
+        (0..count).map(|_| self.slot(usable[dist.sample(rng)])).collect()
+    }
+
+    /// The `k` pool slots nearest `target` (an embedding in the space): not `anchor`, its
+    /// neighbours, or types it may not draw.  Fewer when the pool has fewer.
+    pub(crate) fn nearest(&self, graph: &impl CGraph, anchor: NodeID, target: &[f32], geometry: &Geometry)
+            -> Vec<PoolSlot> {
         let mut neighbours = graph.get_edges(anchor).0.to_vec();
         neighbours.sort_unstable();
         let anchor_type = self.types.map(|t| t.type_of(anchor));
-        let mut scored: Vec<(f32, NodeID)> = self.nodes.iter().enumerate().filter_map(|(i, &node)| {
+        let mut scored: Vec<(f32, usize)> = self.nodes.iter().enumerate().filter_map(|(i, &node)| {
             if node == anchor || neighbours.binary_search(&node).is_ok() { return None }
             if let (Some(t), Some(at)) = (self.types, anchor_type) {
                 if !t.may_draw(at, t.type_of(node)) { return None }
             }
             let d = geometry.distance(target, &self.embeddings[i * self.dims..(i + 1) * self.dims]);
-            if d.is_finite() { Some((d, node)) } else { None }
+            if d.is_finite() { Some((d, i)) } else { None }
         }).collect();
         let k = self.k.min(scored.len());
-        if k == 0 { return }
-        if k < scored.len() {
+        if k > 0 && k < scored.len() {
             scored.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
         }
-        out.extend(scored[..k].iter().map(|(_, n)| *n));
+        scored[..k].iter().map(|(_, i)| self.slot(*i)).collect()
+    }
+
+    /// A slot's node and the seed of its shared embedding: its own stream, apart from the one
+    /// the selection embedding used.
+    fn slot(&self, i: usize) -> PoolSlot {
+        let seed = (self.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(32) ^ 0xD1B5_4A32_D192_ED03;
+        PoolSlot { node: self.nodes[i], seed }
     }
 }
 
@@ -382,7 +447,8 @@ mod tests {
         assert!(NearestNegatives::new(0, 10).is_err());
         assert!(NearestNegatives::new(11, 10).is_err());
         let n = NearestNegatives::new(3, 10).unwrap();
-        assert_eq!((n.k(), n.pool()), (3, 10));
+        assert_eq!((n.k(), n.pool(), n.random()), (3, 10, RandomNegativeSource::Pool));
+        assert_eq!(n.with_random(RandomNegativeSource::Graph).random(), RandomNegativeSource::Graph);
         assert_eq!(HardNegatives::Nearest(n).extra(), 3);
         assert_eq!(HardNegatives::RandomWalk(3).extra(), 0);
     }
@@ -429,17 +495,65 @@ mod tests {
             vec![(0, 6, 1.), (6, 0, 1.), (10, 10, 1.)], false));
         let nodes = vec![0, 1, 6, 7, 8, 9];
         let embeddings: Vec<f32> = [0., 0.1, 0.2, 0.3, 0.4, 0.5].iter().flat_map(|x| [*x, 0.]).collect();
-        let pool = HardPool { k: 2, nodes, embeddings, dims: 2, types: Some(&types) };
-        let mut out = Vec::new();
-        pool.nearest(&graph, 0, &[0., 0.], &Geometry::Euclidean, &mut out);
-        out.sort();
-        assert_eq!(out, vec![7, 8], "not itself (0), a query (1) or its neighbour (6)");
+        let pool = HardPool { k: 2, nodes, embeddings, dims: 2, seed: 5, random: RandomNegativeSource::Pool,
+                              types: Some(&types) };
+        let nearest = |pool: &HardPool, anchor| {
+            let mut out = pool.nearest(&graph, anchor, &[0., 0.], &Geometry::Euclidean);
+            out.sort_by_key(|n| n.node);
+            out
+        };
+        let nodes_of = |out: &[PoolSlot]| out.iter().map(|n| n.node).collect::<Vec<_>>();
+        let first = nearest(&pool, 0);
+        assert_eq!(nodes_of(&first), vec![7, 8], "not itself (0), a query (1) or its neighbour (6)");
+        // Another anchor that picks a slot gets the same seed for it; other slots, and the same
+        // slot of another batch's pool, have their own.
+        let second = nearest(&pool, 1);
+        assert_eq!(nodes_of(&second), vec![6, 7]);
+        assert_eq!(second[1], first[0], "node 7's slot, shared by both anchors");
+        assert_ne!(first[0].seed, first[1].seed);
+        let other_batch = HardPool { seed: 6, nodes: pool.nodes.clone(), embeddings: pool.embeddings.clone(), ..pool };
+        assert_eq!(nodes_of(&nearest(&other_batch, 0)), vec![7, 8]);
+        assert_ne!(nearest(&other_batch, 0), first);
         // Without types the nearest query counts.
-        let pool = HardPool { types: None, ..pool };
-        let mut out = Vec::new();
-        pool.nearest(&graph, 0, &[0., 0.], &Geometry::Euclidean, &mut out);
-        out.sort();
-        assert_eq!(out, vec![1, 7]);
+        let untyped = HardPool { types: None, nodes: pool.nodes.clone(), embeddings: pool.embeddings.clone(), ..pool };
+        assert_eq!(nodes_of(&nearest(&untyped, 0)), vec![1, 7]);
+    }
+
+    /// Random negatives from the pool: only slots the anchor may use, each with its slot's seed,
+    /// every usable slot reachable, and none when there is nothing to draw.
+    #[test]
+    fn test_hard_pool_random_negatives() {
+        let vocab = typed_vocab();
+        let spec: NegativeTypes = "query=product".parse().unwrap();
+        let types = TypedNodes::new(&spec, &vocab).unwrap();
+        let graph = crate::graph::CumCSR::convert(crate::graph::CSR::construct_from_edges(
+            vec![(0, 6, 1.), (6, 0, 1.), (10, 10, 1.)], false));
+        let nodes = vec![0, 1, 6, 7, 7];
+        let pool = HardPool { k: 1, nodes, embeddings: vec![0.; 10], dims: 2, seed: 5,
+                              random: RandomNegativeSource::Pool, types: Some(&types) };
+        assert!(pool.supplies_random());
+        let mut rng = XorShiftRng::seed_from_u64(1);
+        // A query draws products only, its own neighbour included (as random negatives from the
+        // graph may be); the two slots holding product 7 are separate slots with their own seeds.
+        let drawn = pool.random(0, 300, &mut rng);
+        assert_eq!(drawn.len(), 300);
+        let mut seen: Vec<PoolSlot> = drawn.clone();
+        seen.sort_by_key(|s| (s.node, s.seed));
+        seen.dedup();
+        assert_eq!(seen.iter().map(|s| s.node).collect::<Vec<_>>(), vec![6, 7, 7]);
+        for slot in seen.iter() {
+            let share = drawn.iter().filter(|d| *d == slot).count();
+            assert!((70..=130).contains(&share), "slot {:?} drawn {} of 300 times", slot, share);
+        }
+        // The nearest slot of node 7 is one of the two random draws reach: same node, same seed.
+        let near = pool.nearest(&graph, 1, &[0., 0.], &Geometry::Euclidean);
+        assert!(seen.contains(&near[0]));
+        // A product (untyped anchor: any type) never draws itself; an anchor with no usable slot
+        // draws nothing.
+        assert!(pool.random(7, 100, &mut rng).iter().all(|s| s.node != 7));
+        let only_queries = HardPool { nodes: vec![0, 1], embeddings: vec![0.; 4], ..pool };
+        assert!(only_queries.random(0, 5, &mut rng).is_empty());
+        let _ = &graph;
     }
 
     /// A loss's pool gives each anchor every pool node but itself and types it may not draw,

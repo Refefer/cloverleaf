@@ -212,6 +212,15 @@ def draw_pool(graph, size, device, negative_types=None, generator=None):
     return torch.randint(0, graph.num_nodes, (size,), device=device, generator=generator)
 
 
+def pick_slots(usable, count, generator=None):
+    """`count` pool slots per anchor, uniformly and with replacement from those it may use.
+    usable: (B, P) bool.  Returns the slots (B, count) and which anchors had any to draw (B,);
+    the others' slots are placeholders."""
+    drew = usable.any(dim=1)
+    weights = (usable | ~drew[:, None]).float()
+    return torch.multinomial(weights, count, replacement=True, generator=generator), drew
+
+
 def random_negatives(graph, nodes, count, negative_types=None, generator=None):
     """`count` random negatives per anchor, (len(nodes), count): uniform over the other nodes, or
     by type with negative_types."""

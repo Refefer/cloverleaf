@@ -492,13 +492,15 @@ def test_optimizer_and_weighting_settings_round_trip(optimizer, weighting):
 def test_settings_fill_in_the_defaults_that_apply():
     shared, _ = settings(Config(loss=EPLoss.starspace(0.5, 2), nearest_negatives=3, geometry="poincare"))
     assert shared["negative_pool"] == 2048 and shared["curvature"] == 1.0
+    assert shared["random_negatives_from_pool"] is True
     shared, _ = settings(Config())
     assert shared["negative_pool"] is None and shared["curvature"] is None
+    assert shared["random_negatives_from_pool"] is None
     # They read back as a configuration that trains the same way, and settles: a second round
     # trip changes nothing.
     cfg = from_settings(*settings(Config(loss=EPLoss.starspace(0.5, 2), nearest_negatives=3, geometry="poincare")))
     check(cfg)
-    assert (cfg.negative_pool, cfg.curvature) == (2048, 1.0) and from_settings(*settings(cfg)) == cfg
+    assert (cfg.negative_pool, cfg.random_negatives_from_pool, cfg.curvature) == (2048, True, 1.0) and from_settings(*settings(cfg)) == cfg
 
 
 def test_settings_tag_typed_values_with_their_type():

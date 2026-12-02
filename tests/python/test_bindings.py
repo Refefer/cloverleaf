@@ -852,10 +852,12 @@ def _propagators():
         cl.EmbeddingPropagator(0.01, cl.EPLoss.starspace(0.5, 5), 128, 64, 7, 11, max_nodes=10, max_features=0.5,
                                weighted_neighbor_sampling=True, weighted_neighbor_averaging=True,
                                loss_weighting=cl.LossWeighting.Exponential(0.5), valid_pct=0.05,
-                               nearest_negatives=2, negative_pool=32, negative_types="q=p;p=q", attention_heads=4,
+                               nearest_negatives=2, negative_pool=32, random_negatives_from_pool=False,
+                               negative_types="q=p;p=q", attention_heads=4,
                                dense_alpha=0.002, noise=0.1, lr_schedule="constant", init="glorot",
                                update_frequency="epoch", geometry="poincare", curvature=0.5, max_tangent_norm=3.0,
                                embedding_dropout=0.1, attention_dropout=0.2),
+        cl.EmbeddingPropagator(loss=cl.EPLoss.starspace(0.5, 5), nearest_negatives=2, negative_pool=32),
         cl.EmbeddingPropagator(loss_weighting=cl.LossWeighting.Log(), hard_negatives=2, geometry="poincare"),
     ]
     return out
@@ -878,16 +880,19 @@ def test_settings_are_the_constructor_keywords_with_plain_values():
         "passes": 100, "seed": cl.EmbeddingPropagator().settings()["seed"], "max_nodes": None,
         "weighted_neighbor_sampling": False, "weighted_neighbor_averaging": False, "max_features": None,
         "loss_weighting": None, "valid_pct": 0.1, "hard_negatives": 0, "nearest_negatives": None,
-        "negative_pool": None, "negative_types": None, "attention_heads": None, "dense_alpha": 0.001,
+        "negative_pool": None, "random_negatives_from_pool": None, "negative_types": None, "attention_heads": None,
+        "dense_alpha": 0.001,
         "noise": 0.0, "optimizer": {"type": "adam"}, "lr_schedule": "cosine", "init": "unit",
         "update_frequency": "batch", "geometry": "euclidean", "curvature": None, "max_tangent_norm": None,
         "embedding_dropout": 0.0, "attention_dropout": 0.0,
     }
-    full = _propagators()[-2].settings()
+    full = _propagators()[-3].settings()
     assert full["loss"] == {"type": "starspace", "gamma": 0.5, "negatives": 5}
     assert (full["max_nodes"], full["max_features"], full["seed"], full["dims"]) == (10, 0.5, 11, 64)
     assert full["loss_weighting"] == {"type": "exponential", "weight": 0.5}
     assert (full["hard_negatives"], full["nearest_negatives"], full["negative_pool"]) == (0, 2, 32)
+    assert full["random_negatives_from_pool"] is False
+    assert _propagators()[-2].settings()["random_negatives_from_pool"] is True
     assert (full["geometry"], full["curvature"], full["max_tangent_norm"]) == ("poincare", 0.5, 3.0)
     assert (full["embedding_dropout"], full["attention_dropout"], full["attention_heads"]) == (0.1, 0.2, 4)
     last = _propagators()[-1].settings()
@@ -1159,6 +1164,7 @@ def test_embedding_propagator_negative_options(tmp_path):
                                 loss=cl.EPLoss.margin(1.0, 2), indicator=False)
     assert "Nearest" in repr(ep) and "query" in repr(ep)
     for kwargs in [dict(hard_negatives=2, nearest_negatives=2), dict(negative_pool=16),
+                   dict(random_negatives_from_pool=True), dict(random_negatives_from_pool=False, hard_negatives=2),
                    dict(nearest_negatives=0), dict(nearest_negatives=4, negative_pool=2),
                    dict(nearest_negatives=2, loss=cl.EPLoss.rank(0.5, 3)),
                    dict(negative_types="query"), dict(negative_types=""),
@@ -1175,7 +1181,15 @@ def test_embedding_propagator_negative_options(tmp_path):
     ep = cl.EmbeddingPropagator(nearest_negatives=2, negative_pool=8, negative_types="query=product;product=query",
                                 loss=cl.EPLoss.margin(1.0, 2), dims=4, passes=2, batch_size=4, valid_pct=0.0,
                                 indicator=False)
+    # Random negatives come from the same pool, every slot embedded once.
+    assert "Pool" in repr(ep)
     assert len(ep.learn_features(graph, features)) == 16
+    # Or each node's own, from the whole graph.
+    own = cl.EmbeddingPropagator(nearest_negatives=2, negative_pool=8, random_negatives_from_pool=False,
+                                 negative_types="query=product;product=query", loss=cl.EPLoss.margin(1.0, 2),
+                                 dims=4, passes=2, batch_size=4, valid_pct=0.0, indicator=False)
+    assert "Graph" in repr(own)
+    assert len(own.learn_features(graph, cl.FeatureSet.new_from_graph(graph))) == 16
     # Types the graph doesn't have are rejected when learning.
     bad = cl.EmbeddingPropagator(negative_types="query=shoe", dims=4, passes=1, indicator=False)
     with pytest.raises(ValueError):
