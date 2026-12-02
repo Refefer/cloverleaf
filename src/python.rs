@@ -2087,11 +2087,11 @@ impl EmbeddingPropagator {
     ///
     ///    random_negatives_from_pool : Bool - Optional
     ///        With nearest_negatives: each node draws the loss's random negatives from the batch's
-    ///        pool (the candidates it may use, uniformly and with replacement) rather than from
-    ///        the whole graph, and every candidate the batch uses, as a random or a nearest
-    ///        negative, is embedded once for the whole batch.  Much cheaper on the GPU trainer;
-    ///        a node's negatives are then no longer independent of the other nodes'.  Default is
-    ///        False.
+    ///        pool (the candidates it may use, uniformly and with replacement), and every
+    ///        candidate the batch uses, as a random or a nearest negative, is embedded once for
+    ///        the whole batch.  Much cheaper on the GPU trainer; a node's negatives are then not
+    ///        independent of the other nodes'.  False draws each node's own from the whole graph
+    ///        instead.  Default is True.
     ///
     ///    negative_types : String - Optional
     ///        Which node types each node type's negatives may be, as
@@ -2287,15 +2287,18 @@ impl EmbeddingPropagator {
                 "hard_negatives (random walks) and nearest_negatives can't be combined")),
             (Some(n), None) => HardNegatives::RandomWalk(n),
             (None, Some(k)) => {
-                let random = if random_negatives_from_pool.unwrap_or(false) { RandomNegativeSource::Pool }
-                             else { RandomNegativeSource::Graph };
-                HardNegatives::Nearest(NearestNegatives::new(k, negative_pool.unwrap_or(2048))?.with_random(random))
+                let nearest = NearestNegatives::new(k, negative_pool.unwrap_or(2048))?;
+                HardNegatives::Nearest(match random_negatives_from_pool {
+                    Some(true) => nearest.with_random(RandomNegativeSource::Pool),
+                    Some(false) => nearest.with_random(RandomNegativeSource::Graph),
+                    None => nearest
+                })
             },
             (None, None) if negative_pool.is_some() => return Err(PyValueError::new_err(
                 "negative_pool applies only with nearest_negatives")),
             (None, None) => d.hard_negatives
         };
-        if random_negatives_from_pool == Some(true) && !matches!(hard, HardNegatives::Nearest(_)) {
+        if random_negatives_from_pool.is_some() && !matches!(hard, HardNegatives::Nearest(_)) {
             return Err(PyValueError::new_err("random_negatives_from_pool applies only with nearest_negatives"))
         }
         let negative_types = negative_types.map(|t| t.parse::<NegativeTypes>()).transpose()?;
@@ -2396,7 +2399,7 @@ impl EmbeddingPropagator {
         d.set_item("nearest_negatives", nearest.map(|n| n.k()))?;
         d.set_item("negative_pool", nearest.map(|n| n.pool()))?;
         d.set_item("random_negatives_from_pool",
-                   nearest.map(|n| n.random() == RandomNegativeSource::Pool).unwrap_or(false))?;
+                   nearest.map(|n| n.random() == RandomNegativeSource::Pool))?;
         d.set_item("negative_types", ep.negative_types.as_ref().map(|t| t.to_string()))?;
         d.set_item("attention_heads", m.attention_heads)?;
         d.set_item("dense_alpha", short(ep.dense_alpha))?;

@@ -191,7 +191,7 @@ SETTINGS = [
     {"loss": EPLoss.starspace(1.0, 6), "nearest_negatives": 6, "negative_types": "query=product;product=query",
      "geometry": "poincare", "curvature": 0.3, "optimizer": Optimizer.rowwise_adagrad(), "max_nodes": 12,
      "max_features": 0.5, "weighted_neighbor_averaging": True, "embedding_dropout": 0.1},
-    {"loss": EPLoss.margin(0.5, 4), "nearest_negatives": 3, "negative_pool": 64, "random_negatives_from_pool": True},
+    {"loss": EPLoss.margin(0.5, 4), "nearest_negatives": 3, "negative_pool": 64, "random_negatives_from_pool": False},
     {"loss": EPLoss.rankspace(0.9, 2), "attention_heads": 4, "attention_dropout": 0.6, "update_frequency": "epoch",
      "lr_schedule": "constant", "init": "glorot", "loss_weighting": LossWeighting.Exponential(0.5),
      "optimizer": Optimizer.rowwise_adam(), "max_features": 5, "weighted_neighbor_sampling": True},
@@ -207,7 +207,7 @@ SETTINGS = [
 
 
 @pytest.mark.parametrize("kwargs", SETTINGS, ids=lambda k: (spec.text(k["loss"]) if "loss" in k else "defaults")
-                         + (", pooled" if k.get("random_negatives_from_pool") else ""))
+                         + (", own random" if k.get("random_negatives_from_pool") is False else ""))
 def test_settings_move_between_the_trainers_unchanged(kwargs):
     """cloverleaf reads the settings this trainer writes and writes them back the same, and this
     trainer reads cloverleaf's: the same names, defaults and typed values on both sides."""

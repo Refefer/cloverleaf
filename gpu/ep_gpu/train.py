@@ -51,10 +51,11 @@ class Config:
                                      # pool nearest h~(v), other than v, its neighbours and
                                      # types it may not draw
     negative_pool: int | None = None  # nearest_negatives' pool size (2048)
-    random_negatives_from_pool: bool = False  # with nearest_negatives: each anchor's random
-                                     # negatives are slots of that pool too (ones it may use,
-                                     # uniformly, with replacement), and every slot is embedded
-                                     # once for the whole batch: far fewer embeddings per batch
+    random_negatives_from_pool: bool | None = None  # with nearest_negatives (True): each anchor's
+                                     # random negatives are slots of that pool too (ones it may
+                                     # use, uniformly, with replacement), and every slot is
+                                     # embedded once for the whole batch: far fewer embeddings
+                                     # per batch.  False draws each anchor's from the graph
     negative_types: str | None = None  # which node types each anchor type's negatives may be, as
                                      # "query=product;product=product,query"; anchor types left
                                      # out may draw any node
@@ -140,6 +141,11 @@ def negative_pool(cfg):
     return cfg.negative_pool if cfg.negative_pool is not None else DEFAULT_NEGATIVE_POOL
 
 
+def random_negatives_from_pool(cfg):
+    """Whether the random negatives are pool slots: with nearest negatives, unless turned off."""
+    return cfg.nearest_negatives is not None and cfg.random_negatives_from_pool is not False
+
+
 def check(cfg):
     """Raises ValueError for settings that can't train, as EmbeddingPropagation::validate does."""
     loss = cfg.loss
@@ -180,7 +186,7 @@ def check(cfg):
     if cfg.nearest_negatives is None:
         if cfg.negative_pool is not None:
             raise ValueError("negative_pool applies only with nearest_negatives")
-        if cfg.random_negatives_from_pool:
+        if cfg.random_negatives_from_pool is not None:
             raise ValueError("random_negatives_from_pool applies only with nearest_negatives")
     else:
         if not 1 <= cfg.nearest_negatives <= negative_pool(cfg):
@@ -395,7 +401,7 @@ def reconstruction_loss(model, graph, nodes, cfg, generator, ctx):
         # dropout to choose them.
         pool = sampling.draw_pool(graph, negative_pool(cfg), nodes.device, ctx.negative_types, generator)
         unusable = _pool_exclusions(graph, ctx, nodes, pool, False)
-        if cfg.random_negatives_from_pool:
+        if random_negatives_from_pool(cfg):
             picks, drew = sampling.pick_slots(~unusable, count, generator)
         else:
             neg = sampling.random_negatives(graph, nodes, count, ctx.negative_types, generator)
@@ -405,7 +411,7 @@ def reconstruction_loss(model, graph, nodes, cfg, generator, ctx):
             d = d.masked_fill(move(unusable | neighbours) | ~torch.isfinite(d), float("inf"))
             nearest = d.topk(cfg.nearest_negatives, dim=1, largest=False)
         found = torch.isfinite(nearest.values)
-        if cfg.random_negatives_from_pool:
+        if random_negatives_from_pool(cfg):
             # Every slot is embedded once for the loss, and each anchor's random and nearest
             # negatives are rows of that one embedding.
             slots = _embed_nodes(model, graph, pool[None, :], cfg, generator)[0]
@@ -616,6 +622,7 @@ def settings(cfg):
         (own if f.name in GPU_ONLY else shared)[f.name] = spec.to_json(value) if f.name in TYPED else value
     if cfg.nearest_negatives is not None:
         shared["negative_pool"] = negative_pool(cfg)
+        shared["random_negatives_from_pool"] = random_negatives_from_pool(cfg)
     if cfg.geometry == "poincare" and cfg.curvature is None:
         shared["curvature"] = 1.0
     return shared, own
@@ -669,6 +676,8 @@ def add_config_arguments(parser):
                                 metavar="EXPR", help=None if value is None else f"default: {spec.text(value)}")
         elif isinstance(value, bool):
             parser.add_argument(flag, action="store_true")
+        elif name == "random_negatives_from_pool":
+            parser.add_argument(flag, action=argparse.BooleanOptionalAction, default=None)
         elif name in ("max_features", "max_nodes"):
             parser.add_argument(flag, type=_sample_arg, default=None)
         elif name in ("nearest_negatives", "negative_pool", "attention_heads"):

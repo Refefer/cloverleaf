@@ -96,8 +96,8 @@ def bipartite(tmp_path):
     ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, curvature=0.3)),
     ("euclidean", 3, dict(negative_types="query=product;product=query")),
     ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, negative_types="query=product")),
-    ("euclidean", 2, dict(nearest_negatives=2, negative_pool=16, random_negatives_from_pool=True)),
-    ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, random_negatives_from_pool=True,
+    ("euclidean", 2, dict(nearest_negatives=2, negative_pool=16, random_negatives_from_pool=False)),
+    ("poincare", 2, dict(nearest_negatives=2, negative_pool=16, random_negatives_from_pool=False,
                          negative_types="query=product;product=query", curvature=0.3)),
     ("euclidean", 3, dict(hard_negatives=2)),
 ])
@@ -120,7 +120,7 @@ def test_mixed_and_typed_negatives_separate_the_groups(bipartite, geometry, nega
     dict(hard_negatives=1, nearest_negatives=1),
     dict(negative_pool=8),                                                 # only with nearest_negatives
     dict(random_negatives_from_pool=True),                                 # likewise
-    dict(random_negatives_from_pool=True, hard_negatives=1),
+    dict(random_negatives_from_pool=False, hard_negatives=1),
     dict(nearest_negatives=4, negative_pool=2),
     dict(nearest_negatives=0),
     dict(nearest_negatives=2, loss=EPLoss.rank(0.5, 1)),                   # margin and StarSpace only
@@ -135,7 +135,7 @@ def nearest_setup(bipartite, monkeypatch, pool, k, negative_types=None):
     """One batch's reconstruction loss with a fixed pool, recording the negatives it embedded
     and the mask the loss got."""
     cfg = Config(dims=8, loss=EPLoss.starspace(0.5, 2), nearest_negatives=k, negative_pool=len(pool),
-                 negative_types=negative_types, valid_pct=0.0, device="cpu")
+                 random_negatives_from_pool=False, negative_types=negative_types, valid_pct=0.0, device="cpu")
     model, _, _ = build(cfg, bipartite.num_features, torch.device("cpu"))
     ctx = Context.build(bipartite, cfg)
     monkeypatch.setattr(sampling, "draw_pool", lambda *a, **kw: torch.tensor(pool))
@@ -186,7 +186,7 @@ def pooled_setup(bipartite, monkeypatch, pool, k, count=3, negative_types=None):
     """One batch's reconstruction loss with random negatives from a fixed pool, recording every
     embedding call, the negatives' vectors and the mask the loss got."""
     cfg = Config(dims=8, loss=EPLoss.starspace(0.5, count), nearest_negatives=k, negative_pool=len(pool),
-                 random_negatives_from_pool=True, negative_types=negative_types, valid_pct=0.0, device="cpu")
+                 negative_types=negative_types, valid_pct=0.0, device="cpu")
     model, _, _ = build(cfg, bipartite.num_features, torch.device("cpu"))
     ctx = Context.build(bipartite, cfg)
     monkeypatch.setattr(sampling, "draw_pool", lambda *a, **kw: torch.tensor(pool))

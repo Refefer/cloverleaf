@@ -83,13 +83,13 @@ pub struct NearestNegatives {
 
 impl NearestNegatives {
     /// `k` nearest of a `pool`-node pool per batch; needs 1 <= k <= pool.  Random negatives come
-    /// from the whole graph.
+    /// from the same pool.
     pub fn new(k: usize, pool: usize) -> Result<Self, Error> {
         if k == 0 || pool < k {
             return Err(Error::InvalidArgument(format!(
                 "nearest hard negatives need 1 <= k <= pool, got k {} and pool {}", k, pool)))
         }
-        Ok(NearestNegatives { k, pool, random: RandomNegativeSource::Graph })
+        Ok(NearestNegatives { k, pool, random: RandomNegativeSource::default() })
     }
 
     /// Where the loss's random negatives come from.
@@ -110,7 +110,6 @@ pub enum RandomNegativeSource {
     /// Each anchor draws its own from the whole graph (by type, with [`NegativeTypes`]), and
     /// every negative is embedded for that anchor alone, from its own sample of the node's
     /// features.
-    #[default]
     Graph,
 
     /// Each anchor draws its own from the batch's pool: the slots it may use (not itself, and
@@ -119,6 +118,7 @@ pub enum RandomNegativeSource {
     /// of the node's features and one dropout mask.  A batch then embeds at most the pool's
     /// nodes as negatives, however many anchors and negatives it has, which is much cheaper;
     /// an anchor's negatives are no longer independent of the other anchors'.
+    #[default]
     Pool
 }
 
@@ -447,8 +447,8 @@ mod tests {
         assert!(NearestNegatives::new(0, 10).is_err());
         assert!(NearestNegatives::new(11, 10).is_err());
         let n = NearestNegatives::new(3, 10).unwrap();
-        assert_eq!((n.k(), n.pool(), n.random()), (3, 10, RandomNegativeSource::Graph));
-        assert_eq!(n.with_random(RandomNegativeSource::Pool).random(), RandomNegativeSource::Pool);
+        assert_eq!((n.k(), n.pool(), n.random()), (3, 10, RandomNegativeSource::Pool));
+        assert_eq!(n.with_random(RandomNegativeSource::Graph).random(), RandomNegativeSource::Graph);
         assert_eq!(HardNegatives::Nearest(n).extra(), 3);
         assert_eq!(HardNegatives::RandomWalk(3).extra(), 0);
     }
