@@ -430,8 +430,11 @@ impl EmbeddingPropagation {
                                                  pool: pool.as_ref(), lists: lists.as_ref() };
 
                 let n_nodes = nodes.len();
-                // Compute grads for batch
-                let grads: Vec<_> = nodes.par_iter().filter_map(|node_id| {
+                // Each node's gradients are summed into the batch's as they are produced.  Holding
+                // every node's own map until the batch is done costs nodes x features x dims at
+                // once, for each batch in flight; summed as they come, a batch holds about one
+                // vector per distinct feature it touches.
+                let batch = nodes.par_iter().filter_map(|node_id| {
                     let n_id = **node_id;
                     let mut rng = XorShiftRng::seed_from_u64(node_seed(self.seed, pass, i, n_id));
                     let params = model.params(Mode::Train);
@@ -464,32 +467,12 @@ impl EmbeddingPropagation {
                     } else {
                         None
                     }
-                }).collect();
+                }).fold(BatchGradients::default, |mut sum, (loss_value, grads)| {
+                    sum.add(loss_value, grads);
+                    sum
+                }).reduce(BatchGradients::default, BatchGradients::merge);
 
-                let cnt = grads.len();
-                
-                // We are using std Hashmap instead of hashbrown due to a weird bug
-                // where the optimizer, for whatever reason, has trouble draining it
-                // on 0.13.  We'll keep testing it on subsequent fixes but until then
-                // std is the way to go.
-                let mut all_grads = CHashMap::new();
-
-                // Since we're dealing with multiple reconstructions with likely shared features,
-                // we aggregate all the gradients
-                let mut dense: Option<Vec<f32>> = None;
-                let error = grads.into_iter().map(|(err, (grad_set, dense_grad))| {
-                    if let Some(g) = dense_grad {
-                        match dense.as_mut() {
-                            Some(sum) => sum.iter_mut().zip(g.iter()).for_each(|(s, gi)| *s += gi),
-                            None => dense = Some(g)
-                        }
-                    }
-                    for (feat, grad) in grad_set.into_iter() {
-                        let e = all_grads.entry(feat).or_insert_with(|| vec![0.; grad.len()]);
-                        e.iter_mut().zip(grad.iter()).for_each(|(ei, gi)| *ei += *gi);
-                    }
-                    err
-                }).sum::<f32>();
+                let BatchGradients { features: mut all_grads, dense, error, nodes: cnt } = batch;
 
                 if let Some(acc) = &epoch_grads {
                     // Applied once the whole pass is done.
@@ -748,6 +731,59 @@ impl EmbeddingPropagation {
         (grads, dense)
     }
 
+}
+
+/// The gradients of one batch, summed over its nodes: per feature, the dense (attention)
+/// weights', the summed loss and how many nodes had one.
+// std's HashMap rather than hashbrown's: the optimizer has had trouble draining hashbrown 0.13's.
+#[derive(Default)]
+struct BatchGradients {
+    features: CHashMap<usize, Vec<f32>>,
+    dense: Option<Vec<f32>>,
+    error: f32,
+    nodes: usize
+}
+
+impl BatchGradients {
+    fn add_dense(&mut self, grad: Option<Vec<f32>>) {
+        if let Some(g) = grad {
+            match self.dense.as_mut() {
+                Some(sum) => sum.iter_mut().zip(g.iter()).for_each(|(s, gi)| *s += gi),
+                None => self.dense = Some(g)
+            }
+        }
+    }
+
+    fn add_feature(&mut self, feat: usize, grad: Vec<f32>) {
+        match self.features.entry(feat) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().iter_mut().zip(grad.iter()).for_each(|(ei, gi)| *ei += *gi);
+            },
+            std::collections::hash_map::Entry::Vacant(e) => { e.insert(grad); }
+        }
+    }
+
+    /// Adds one node's loss and gradients.
+    fn add(&mut self, loss: f32, (features, dense): (HashMap<usize, Vec<f32>>, Option<Vec<f32>>)) {
+        self.error += loss;
+        self.nodes += 1;
+        self.add_dense(dense);
+        for (feat, grad) in features.into_iter() {
+            self.add_feature(feat, grad);
+        }
+    }
+
+    /// The sum of two parts of a batch; the smaller is poured into the larger.
+    fn merge(self, other: Self) -> Self {
+        let (mut into, from) = if self.features.len() >= other.features.len() { (self, other) } else { (other, self) };
+        into.error += from.error;
+        into.nodes += from.nodes;
+        into.add_dense(from.dense);
+        for (feat, grad) in from.features.into_iter() {
+            into.add_feature(feat, grad);
+        }
+        into
+    }
 }
 
 /// Where one batch's negatives come from: the random sampler, the nearest hard negatives' pool,
