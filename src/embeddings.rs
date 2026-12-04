@@ -181,17 +181,25 @@ impl EmbeddingStore {
     ) -> Vec<NodeDistance>  
         where F: Sync + Fn(NodeID) -> bool 
     {
+        // Ranked by the distance's ranking key, which can be cheaper than the distance; only
+        // the k kept get their distance computed.
         let query_emb = self.extract_vec(q);
-        (0..self.len()).into_par_iter().filter(|node_id| filter(*node_id)).map(|node_id| {
+        let nearest = (0..self.len()).into_par_iter().filter(|node_id| filter(*node_id)).map(|node_id| {
             let node_emb = self.get_embedding(node_id);
-            (node_id, self.distance.compute(query_emb, node_emb))
-        }).fold(|| TopK::new(k), |mut acc, (node_id, dist)| {
-            acc.push(node_id, dist);
+            (node_id, self.distance.ranking_key(query_emb, node_emb))
+        }).fold(|| TopK::new(k), |mut acc, (node_id, key)| {
+            acc.push(node_id, key);
             acc
         }).reduce(|| TopK::new(k),|mut tk1, tk2| {
             tk1.extend(tk2);
             tk1
-        }).into_sorted()
+        }).into_sorted();
+        let mut top = TopK::new(k);
+        for nd in nearest.iter() {
+            let node_id = *nd.to_tup().0;
+            top.push(node_id, self.distance.compute(query_emb, self.get_embedding(node_id)));
+        }
+        top.into_sorted()
     }
 
 }
@@ -613,4 +621,29 @@ mod embedding_tests {
         let es = EmbeddingBuffer::new().into_store(Distance::Cosine);
         assert_eq!((es.len(), es.dims()), (0, 0));
     }
+    #[test]
+    fn poincare_nearest_neighbors_are_the_smallest_distances_in_order() {
+        use crate::geometry::{Curvature, PoincareBall};
+        use rand::prelude::*;
+        let curvature = Curvature::new(0.3).unwrap();
+        let ball = PoincareBall::new(curvature, None).unwrap();
+        let mut rng = rand_xorshift::XorShiftRng::seed_from_u64(3);
+        let (nodes, dims) = (500, 24);
+        let mut values = Vec::with_capacity(nodes * dims);
+        for _ in 0..nodes {
+            let mut point: Vec<f32> = (0..dims).map(|_| rng.gen_range(-0.4f32..0.4)).collect();
+            ball.exp0(&mut point);
+            values.extend(point);
+        }
+        let es = EmbeddingStore::new_with_vec(nodes, dims, Distance::Poincare(curvature), values).unwrap();
+        let query = es.get_embedding(17).to_vec();
+        let mut expected: Vec<(NodeID, f32)> = (0..nodes).filter(|id| id % 3 != 0)
+            .map(|id| (id, es.distance().compute(&query, es.get_embedding(id)))).collect();
+        expected.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        let got: Vec<(NodeID, f32)> = es.nearest_neighbor(&Entity::Embedding(&query), 10, |id| id % 3 != 0)
+            .iter().map(|nd| nd.to_tup_cloned()).collect();
+        assert_eq!(got, expected[..10].to_vec());
+        assert_eq!(got[0], (17, es.distance().compute(&query, &query)));
+    }
+
 }
