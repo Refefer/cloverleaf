@@ -14,6 +14,7 @@
 //! The arithmetic matches the GPU trainer's (`gpu/ep_gpu/geometry.py`), clamps included, so
 //! embeddings trained on either side embed and score the same way here.
 use crate::autograd::ANode;
+use crate::distance::Distance;
 use crate::error::Error;
 
 /// A Poincaré ball's curvature magnitude c: the ball has curvature -c and radius 1 / sqrt(c).
@@ -34,18 +35,28 @@ impl Curvature {
         self.0
     }
 
-    /// The hyperbolic distance between two points of the ball.
-    pub fn distance(&self, x: &[f32], y: &[f32]) -> f32 {
+    /// How close to the edge, as 1 - c|x|^2, a point is before distances to it are computed
+    /// from f64 sums.
+    const EDGE: f64 = 1e-3;
+
+    /// `2c |x - y|^2 / ((1 - c|x|^2)(1 - c|y|^2))`: what the hyperbolic distance is the
+    /// `arcosh(1 + .)` of.  It grows with the distance, so it ranks pairs the same way without
+    /// the square root and logarithm.
+    pub fn separation(&self, x: &[f32], y: &[f32]) -> f64 {
         let c = self.0 as f64;
-        let (mut diff2, mut xx, mut yy) = (0f64, 0f64, 0f64);
-        for (a, b) in x.iter().zip(y.iter()) {
-            let (a, b) = (*a as f64, *b as f64);
-            diff2 += (a - b) * (a - b);
-            xx += a * a;
-            yy += b * b;
+        let (mut diff2, mut xx, mut yy) = Distance::squared_sums(x, y);
+        // The vectorized sums carry f32 rounding, about 1e-7 of |x|^2.  Against the edge of the
+        // ball 1 - c|x|^2 is itself that small, so there the sums are redone in f64.
+        if (1. - c * xx).min(1. - c * yy) < Self::EDGE {
+            (diff2, xx, yy) = Distance::squared_sums_f64(x, y);
         }
         let denom = ((1. - c * xx) * (1. - c * yy)).max(1e-15);
-        (arcosh_1p(2. * c * diff2 / denom) / c.sqrt()) as f32
+        2. * c * diff2 / denom
+    }
+
+    /// The hyperbolic distance between two points of the ball.
+    pub fn distance(&self, x: &[f32], y: &[f32]) -> f32 {
+        (arcosh_1p(self.separation(x, y)) / (self.0 as f64).sqrt()) as f32
     }
 }
 

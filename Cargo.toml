@@ -50,6 +50,10 @@ harness = false
 name = "bench_policy_evaluation"
 harness = false
 
+[[bench]]
+name = "bench_distance"
+harness = false
+
 [profile.bench]
 debug = true
 
