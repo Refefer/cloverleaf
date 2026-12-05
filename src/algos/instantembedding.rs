@@ -84,10 +84,10 @@ impl InstantEmbeddings {
                         walks: walks,
                         beta: beta,
                         single_threaded: false,
-                        seed: seed + node_id as u64
+                        seed: seed + node_id as u64, sampling: Default::default()
                     };
 
-                    rwr.sample_bfs(graph, node_id)
+                    rwr.sample(graph, node_id)
                 },
                 Estimator::SparsePPR { p, eps } => ppr_estimate(graph, node_id, p, eps)
             };

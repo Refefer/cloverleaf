@@ -18,7 +18,8 @@ impl <S: CDFGraph> Sampler<S> for Weighted {
             return None
         }
 
-        let idx = weighted_sample_cdf(weights, rng);
+        // A draw above the row's last CDF entry (rounding) belongs to the last edge.
+        let idx = weighted_sample_cdf(weights, rng).min(edges.len() - 1);
         Some(edges[idx])
     }
 }

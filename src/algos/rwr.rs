@@ -3,13 +3,82 @@
 use hashbrown::{HashMap,HashSet};
 use rand::prelude::*;
 use rand_xorshift::XorShiftRng;
-use rand_distr::{Binomial,Distribution,Uniform};
+use rand_distr::{Binomial,Distribution};
 use rayon::prelude::*;
 
 use crate::graph::{Graph,NodeID,CDFtoP,CDFGraph};
 use crate::error::Error;
 use crate::sampler::{Sampler, Weighted, Unweighted, weighted_sample_cdf};
 use crate::algos::utils::Sample;
+
+/// How a walk picks its next edge.  A node's walks step together, so each method is asked for
+/// several samples of one node's edges at a time.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum EdgeSampling {
+    /// Every edge is equally likely, whatever its weight.
+    Uniform,
+    /// In proportion to weight, every sample an independent draw by binary search on the row's
+    /// CDF: O(log degree) each.
+    #[default]
+    Exact,
+    /// In proportion to weight, as in XWalk (Eskreis-Winkler et al., 2023): the first sample is
+    /// an exact draw and the rest come from a Metropolis-Hastings chain started there, with a
+    /// uniformly random edge as the proposal: O(1) each.  The samples have the right
+    /// distribution but are correlated, heavily so on rows with skewed weights, where a given
+    /// number of walks is worth far fewer independent draws.
+    MetropolisHastings,
+}
+
+impl EdgeSampling {
+    /// Adds `walks` samples of `node`'s edges to `entries`, as counts per neighbour.  Walks at a
+    /// node without out edges restart from `origin`.
+    fn draw<G: CDFGraph>(
+        self,
+        graph: &G,
+        node: NodeID,
+        walks: usize,
+        origin: NodeID,
+        rng: &mut impl Rng,
+        entries: &mut HashMap<NodeID, usize>
+    ) {
+        if walks == 0 { return }
+        let (edges, weights) = graph.get_edges(node);
+        if edges.is_empty() {
+            *entries.entry(origin).or_insert(0) += walks;
+            return;
+        }
+        // A draw above the row's last CDF entry (rounding) belongs to the last edge.
+        let last = edges.len() - 1;
+        match self {
+            EdgeSampling::Uniform => for _ in 0..walks {
+                *entries.entry(edges[rng.gen_range(0..=last)]).or_insert(0) += 1;
+            },
+            EdgeSampling::Exact => for _ in 0..walks {
+                let idx = weighted_sample_cdf(weights, rng).min(last);
+                *entries.entry(edges[idx]).or_insert(0) += 1;
+            },
+            EdgeSampling::MetropolisHastings => {
+                let probs = CDFtoP::new(weights);
+                let mut cur_idx = weighted_sample_cdf(weights, rng).min(last);
+                *entries.entry(edges[cur_idx]).or_insert(0) += 1;
+                for _ in 1..walks {
+                    // A rejected proposal counts the current edge again: the repeats are what
+                    // give a heavy edge its share.
+                    let candidate = rng.gen_range(0..=last);
+                    if rng.gen::<f32>() * probs.prob(cur_idx) < probs.prob(candidate) {
+                        cur_idx = candidate;
+                    }
+                    *entries.entry(edges[cur_idx]).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The most samples drawn from one node in one go.  A node holding more walks than this (the
+/// start node, on the first step) has them drawn in pieces of this size, on separate threads;
+/// a step with no more samples than this in total runs on the calling thread.
+const DRAW_CHUNK: usize = 4096;
 
 /// Seed for the rng [`seeded_rollouts`] draws rollout seeds from, when none is given.
 pub const ROLLOUT_SEED: u64 = crate::DEFAULT_SEED + 125;
@@ -20,14 +89,17 @@ pub struct RWR {
     pub walks: usize,
     pub beta: f32,
     pub single_threaded: bool,
-    pub seed: u64
+    pub seed: u64,
+    /// How walks pick their next edge.
+    pub sampling: EdgeSampling
 }
 
 impl RWR {
-    /// A walker with the defaults the Python bindings use: beta of 0.5, multithreaded, and the
-    /// default seed.
+    /// A walker with the defaults the Python bindings use: beta of 0.5, multithreaded, the
+    /// default seed and exact edge sampling.
     pub fn new(steps: Sample, walks: usize) -> Self {
-        RWR { steps, walks, beta: 0.5, single_threaded: false, seed: crate::DEFAULT_SEED }
+        RWR { steps, walks, beta: 0.5, single_threaded: false, seed: crate::DEFAULT_SEED,
+              sampling: EdgeSampling::default() }
     }
 
     /// [`new`](Self::new) with the walk length given as a restart parameter: `restarts` >= 1
@@ -39,207 +111,102 @@ impl RWR {
         Ok(RWR::new(steps, walks))
     }
 
-    /// Each node's score as the end of a walk from `start_node`, discounted by degree.  Weighted
-    /// walks follow edges by weight, sampled level by level ([`sample_bfs`](Self::sample_bfs));
-    /// unweighted ones pick neighbours uniformly, one walk at a time ([`sample`](Self::sample)).
-    pub fn walk_scores<G: CDFGraph + Send + Sync>(
-        &self,
-        graph: &G,
-        start_node: NodeID,
-        weighted: bool
-    ) -> HashMap<NodeID, f32> {
-        if weighted {
-            self.sample_bfs(graph, start_node)
-        } else {
-            self.sample(graph, &Unweighted, start_node)
-        }
-    }
-
-    pub fn sample<G: Graph + Send + Sync>(
-        &self, 
-        graph: &G, 
-        sampler: &impl Sampler<G>,
-        start_node: NodeID
-    ) -> HashMap<NodeID, f32> {
-        if self.single_threaded {
-            self.sample_st(graph, sampler, start_node)
-        } else {
-            self.sample_mt(graph, sampler, start_node)
-        }
-    }
-
-    fn sample_mt<G: Graph + Send + Sync>(
-        &self, 
-        graph: &G, 
-        sampler: &impl Sampler<G>,
-        start_node: NodeID
-    ) -> HashMap<NodeID, f32> {
-        let mut ret = (0..self.walks).into_par_iter()
-            .map(|idx| {
-                let mut rng = XorShiftRng::seed_from_u64(self.seed + idx as u64);
-                self.walk(graph, sampler, start_node, &mut rng) 
-            }).fold(|| HashMap::new(), |mut acc, node_id| {
-                *acc.entry(node_id).or_insert(0f32) += 1.; 
-                acc
-            }).reduce(|| HashMap::new(),|mut hm1, hm2| {
-                hm2.into_iter().for_each(|(k, v)| {
-                    let e = hm1.entry(k).or_insert(0f32); 
-                    *e = *e + v;
-                });
-                hm1
-            });
-
-        ret.par_iter_mut()
-            .for_each(|(k, v)| {
-                // Walks can end on nodes without out edges; treat them as degree 1.
-                let d = (graph.degree(*k).max(1) as f32).powf(self.beta);
-                *v /= (self.walks as f32) * d;
-            });
-        ret
-    }
-
-    fn sample_st<G: Graph + Send + Sync>(
-        &self, 
-        graph: &G, 
-        sampler: &impl Sampler<G>,
-        start_node: NodeID
-    ) -> HashMap<NodeID, f32> {
-        let mut counts = HashMap::new();
-        let mut rng = XorShiftRng::seed_from_u64(self.seed);
-
-        (0..self.walks).for_each(|_| {
-            let node = self.walk(graph, sampler, start_node, &mut rng);
-            *counts.entry(node).or_insert(0f32) += 1f32; 
-        });
-
-        counts.iter_mut()
-            .for_each(|(k, v)| {
-                // Walks can end on nodes without out edges; treat them as degree 1.
-                let d = (graph.degree(*k).max(1) as f32).powf(self.beta);
-                *v /= (self.walks as f32) * d;
-            });
-        counts 
-    }
-
-    fn sample_level<G: CDFGraph + Send + Sync>(
-        &self, 
-        graph: &G, 
-        start_node: NodeID,
-        walks: usize,
-        origin: NodeID,
-        rng: &mut impl Rng,
-        entries: &mut HashMap<NodeID, usize>
-    ) {
-
-        let (edges, weights) = graph.get_edges(start_node);
-        let probs = CDFtoP::new(weights);
-        let mut cur_idx = weighted_sample_cdf(weights, rng);
-        if edges.len() > 0 {
-            let dist = Uniform::new(0, edges.len());
-            for _ in 0..walks {
-                let candidate = dist.sample(rng);
-                let cur_p = probs.prob(cur_idx);
-                let new_p = probs.prob(candidate);
-                if rng.gen::<f32>() < new_p / cur_p {
-                    cur_idx = candidate;
-                }
-                *entries.entry(edges[cur_idx]).or_insert(0) += 1;
-            }
-        } else {
-            // Like `walk`, every walk at a dead end restarts from the origin.
-            *entries.entry(origin).or_insert(0) += walks;
-        }
-    }
-
-    pub fn sample_bfs<G: CDFGraph + Send + Sync>(
+    /// Each node's score as the end of a walk from `start_node`, discounted by degree.
+    ///
+    /// The walks advance level by level: all the walks standing on a node take their next step
+    /// together, drawn as [`EdgeSampling`] says, so each row is read once per step however many
+    /// walks pass through it.  A step's nodes are sampled on every core unless
+    /// `single_threaded`.  Each node's samples are seeded from the walker's seed, the step and
+    /// the node, so the scores are the same on one thread or many.
+    pub fn sample<G: CDFGraph + Send + Sync>(
         &self, 
         graph: &G, 
         start_node: NodeID
     ) -> HashMap<NodeID, f32> {
-        let mut rng = XorShiftRng::seed_from_u64(self.seed as u64);
-        let mut ret = HashMap::new();
-
-        let mut counts = HashMap::new();
-        let mut next_counts = HashMap::new();
-        counts.insert(start_node, self.walks);
-
-        // Zero-length walks terminate at the start node, matching `walk`.
+        let mut ends: HashMap<NodeID, usize> = HashMap::new();
+        let mut level: Vec<(NodeID, usize)> = Vec::new();
+        // Zero-length walks end where they start.
         if matches!(self.steps, Sample::Fixed(0)) {
-            std::mem::swap(&mut ret, &mut counts);
+            ends.insert(start_node, self.walks);
+        } else if self.walks > 0 {
+            level.push((start_node, self.walks));
         }
 
-        let mut pass = 1;
-        loop {
-            if counts.len() == 0 { break }
-            counts.drain().for_each(|(node_id, num_walks)| {
-                self.sample_level(graph, node_id, num_walks, start_node, &mut rng, &mut next_counts);
-            });
+        let merge = |mut a: HashMap<NodeID, usize>, mut b: HashMap<NodeID, usize>| {
+            if a.len() < b.len() { std::mem::swap(&mut a, &mut b); }
+            b.into_iter().for_each(|(k, v)| *a.entry(k).or_insert(0) += v);
+            a
+        };
 
+        // (node, samples to draw, which piece of the node's samples this is)
+        let mut tasks: Vec<(NodeID, usize, u64)> = Vec::new();
+        let mut step = 1usize;
+        while !level.is_empty() {
+            tasks.clear();
+            let mut draws = 0;
+            for &(node, count) in level.iter() {
+                draws += count;
+                let pieces = count.div_ceil(DRAW_CHUNK);
+                tasks.extend((0..pieces).map(|i| (node, DRAW_CHUNK.min(count - i * DRAW_CHUNK), i as u64)));
+            }
+            let draw = |mut acc: HashMap<NodeID, usize>, &(node, walks, piece): &(NodeID, usize, u64)| {
+                let mut rng = XorShiftRng::seed_from_u64(self.draw_seed(step, node, piece));
+                self.sampling.draw(graph, node, walks, start_node, &mut rng, &mut acc);
+                acc
+            };
+            let next = if self.single_threaded || draws <= DRAW_CHUNK {
+                tasks.iter().fold(HashMap::new(), draw)
+            } else {
+                tasks.par_iter().fold(HashMap::new, draw).reduce(HashMap::new, merge)
+            };
+
+            level.clear();
             match self.steps {
-                Sample::Fixed(max_pass) => {
-                    if max_pass == pass {
-                        std::mem::swap(&mut ret, &mut next_counts);
+                Sample::Fixed(steps) => {
+                    if steps == step {
+                        ends = next;
                     } else {
-                        std::mem::swap(&mut next_counts, &mut counts);
+                        level.extend(next);
                     }
                 },
                 Sample::Probability(p) => {
-                    next_counts.drain().map(|(node_id, count)| {
+                    // In id order, so the one rng gives each node the same draw every time.
+                    level.extend(next);
+                    level.sort_unstable();
+                    let mut rng = XorShiftRng::seed_from_u64(self.draw_seed(step, start_node, u64::MAX));
+                    level.retain_mut(|(node, count)| {
                         // Each walk stops here independently with probability p.  Rounding the
                         // expected count instead stops every lone walk.
-                        let discount = Binomial::new(count as u64, p as f64)
+                        let stopped = Binomial::new(*count as u64, p as f64)
                             .expect("p is validated by Sample")
                             .sample(&mut rng) as usize;
-                        let rem = count - discount;
-                        *ret.entry(node_id).or_insert(0usize) += discount;
-                        (node_id, rem)
-                    })
-                    .filter(|(_, c)| *c > 0)
-                    .for_each(|(n, c)| { counts.insert(n, c); });
+                        if stopped > 0 {
+                            *ends.entry(*node).or_insert(0) += stopped;
+                        }
+                        *count -= stopped;
+                        *count > 0
+                    });
                 },
-               Sample::All => { panic!("Sample::All is illegal!") }
+                Sample::All => { panic!("Sample::All is illegal!") }
             }
-            pass += 1;
+            step += 1;
         }
-        ret.into_iter()
+
+        ends.into_iter()
             .map(|(k, v)| {
                 // Walks can end on nodes without out edges; treat them as degree 1.
                 let d = (graph.degree(k).max(1) as f32).powf(self.beta);
-                let v = v as f32 / ((self.walks as f32) * d);
-                (k, v)
+                (k, v as f32 / ((self.walks as f32) * d))
             })
             .collect()
     }
-    
-    /// Runs a random walk, returning the terminal node.
-    pub fn walk<G: Graph + Send + Sync>(
-        &self, 
-        graph: &G, 
-        sampler: &impl Sampler<G>,
-        start_node: NodeID,
-        rng: &mut impl Rng
-    ) -> NodeID {
-       let mut cur_node = start_node;
-       match self.steps {
-           Sample::Probability(alpha) => loop {
 
-               // Sample the next edge
-               cur_node = sampler.sample(graph, cur_node, rng)
-                   .unwrap_or(start_node);
-
-               if rng.gen::<f32>() < alpha {
-                   break
-               }
-
-           },
-           Sample::Fixed(steps) => for _ in 0..steps {
-               // Sample the next edge
-               cur_node = sampler.sample(graph, cur_node, rng)
-                   .unwrap_or(start_node);
-           },
-           Sample::All => { panic!("Sample::All is illegal!") }
-       }
-       cur_node
+    /// The seed for one piece of one node's samples at one step.
+    fn draw_seed(&self, step: usize, node: NodeID, piece: u64) -> u64 {
+        self.seed
+            ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (node as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ piece.wrapping_mul(0x1656_67B1_9E37_79F9)
     }
 
 }
@@ -398,7 +365,6 @@ pub fn ppr_estimate<G: Graph>(
 mod rwr_tests {
     use super::*;
     use crate::graph::{CumCSR,CSR};
-    use crate::sampler::Unweighted;
     use float_ord::FloatOrd;
 
     fn build_edges() -> Vec<(usize, usize, f32)> {
@@ -413,54 +379,107 @@ mod rwr_tests {
 
     #[test]
     fn test_rwr() {
-        let edges = build_edges();
-
-        let csr = CSR::construct_from_edges(edges, false);
-        let ccsr = CumCSR::convert(csr);
+        let ccsr = CumCSR::convert(CSR::construct_from_edges(build_edges(), false));
         let rwr = RWR {
             steps: Sample::Probability(0.1),
             walks: 10_000,
             beta: 0.5,
             single_threaded: false,
-            seed: 20222022
+            seed: 20222022, sampling: EdgeSampling::Uniform
         };
 
-        let map = rwr.sample(&ccsr, &Unweighted, 0);
-        println!("{:?}", map);
-        let mut v: Vec<_> = map.into_iter().collect();
+        let map = rwr.sample(&ccsr, 0);
+        // Node 1 is where walks pass most often.  Nodes 0 and 2 are near mirror images (each is
+        // reached from 1 one time in three and leads only back to 1), so their scores are close
+        // and their order is down to the seed.
+        let mut v: Vec<_> = map.iter().map(|(idx, w)| (*idx, *w)).collect();
         v.sort_by_key(|(_idx, w)| FloatOrd(*w));
-
-        assert_eq!(v[0].0, 0);
-        assert_eq!(v[1].0, 2);
         assert_eq!(v[2].0, 1);
+        assert!((map[&0] - map[&2]).abs() < 0.03, "{:?}", map);
     }
 
-    /// A zero-length walk ends where it starts.  The BFS sampler must terminate (it used to spin
-    /// forever) and agree with the per-walk sampler.
+    /// One step from a node samples its edges in proportion to their weight with either weighted
+    /// method, and evenly with the uniform one.  With beta 0 and fixed steps the scores are the
+    /// raw visit frequencies, as XWalk ranks by.
     #[test]
-    fn test_sample_bfs_zero_steps_terminates() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+    fn test_sample_matches_edge_weights() {
+        let weights: Vec<f32> = (0..60).map(|i| 1. / (1. + i as f32).powf(1.5)).collect();
+        let total: f32 = weights.iter().sum();
+        // Targets in an order unrelated to weight: the graph sorts each row itself.
+        let edges: Vec<_> = weights.iter().enumerate().map(|(i, w)| (0, 1 + (i * 37) % 60, *w)).collect();
+        let graph = CumCSR::convert(CSR::construct_from_edges(edges.clone(), false));
+        for sampling in [EdgeSampling::Uniform, EdgeSampling::Exact, EdgeSampling::MetropolisHastings] {
+            for single_threaded in [true, false] {
+                let rwr = RWR { steps: Sample::Fixed(1), walks: 400_000, beta: 0., single_threaded, seed: 99, sampling };
+                let scores = rwr.sample(&graph, 0);
+                assert!((scores.values().sum::<f32>() - 1.).abs() < 1e-4);
+                for (_, to, w) in edges.iter() {
+                    let expected = if sampling == EdgeSampling::Uniform { 1. / 60. } else { w / total };
+                    let got = scores.get(to).copied().unwrap_or(0.);
+                    assert!((got - expected).abs() < 0.004 + 0.05 * expected, "{:?}, node {}: {} vs {}", sampling, to, got, expected);
+                }
+            }
+        }
+    }
 
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let ccsr = CumCSR::convert(CSR::construct_from_edges(build_edges(), false));
-            let rwr = RWR {
-                steps: Sample::Fixed(0),
-                walks: 100,
-                beta: 0.0,
-                single_threaded: true,
-                seed: 20222022
-            };
-            let bfs = rwr.sample_bfs(&ccsr, 0);
-            let st = rwr.sample(&ccsr, &Unweighted, 0);
-            tx.send((bfs, st)).unwrap();
-        });
+    /// Every walk is counted once, however the edges are sampled; a walk count of zero adds nothing.
+    #[test]
+    fn test_draw_counts_every_walk() {
+        let graph = CumCSR::convert(CSR::construct_from_edges(build_edges(), false));
+        for sampling in [EdgeSampling::Uniform, EdgeSampling::Exact, EdgeSampling::MetropolisHastings] {
+            for walks in [0usize, 1, 2, 17] {
+                let mut entries = HashMap::new();
+                let mut rng = XorShiftRng::seed_from_u64(3);
+                sampling.draw(&graph, 1, walks, 1, &mut rng, &mut entries);
+                assert_eq!(entries.values().sum::<usize>(), walks);
+            }
+        }
+    }
 
-        let (bfs, st) = rx.recv_timeout(Duration::from_secs(10))
-            .expect("sample_bfs did not terminate with Sample::Fixed(0)");
-        assert_eq!(bfs.keys().collect::<Vec<_>>(), vec![&0]);
-        assert_eq!(bfs, st);
+    /// Exact draws are independent, so their frequencies are as close to the weights as a
+    /// multinomial's; the Metropolis-Hastings chain's are not.  Exact sampling is the default.
+    #[test]
+    fn test_exact_sampling_is_default_and_tighter() {
+        assert_eq!(RWR::new(Sample::Fixed(1), 10).sampling, EdgeSampling::Exact);
+        let weights: Vec<f32> = (0..200).map(|i| 1. / (1. + i as f32).powf(1.5)).collect();
+        let total: f32 = weights.iter().sum();
+        let edges: Vec<_> = weights.iter().enumerate().map(|(i, w)| (0, 1 + i, *w)).collect();
+        let graph = CumCSR::convert(CSR::construct_from_edges(edges.clone(), false));
+        // Few enough walks that each seed's Metropolis-Hastings samples are one chain.
+        let error = |sampling| (0..20u64).map(|seed| {
+            let rwr = RWR { steps: Sample::Fixed(1), walks: DRAW_CHUNK, beta: 0., single_threaded: false, seed, sampling };
+            let scores = rwr.sample(&graph, 0);
+            edges.iter().map(|(_, to, w)| (scores.get(to).copied().unwrap_or(0.) - w / total).powi(2)).sum::<f32>()
+        }).sum::<f32>();
+        assert!(error(EdgeSampling::Exact) * 3. < error(EdgeSampling::MetropolisHastings));
+    }
+
+    /// A zero-length walk ends where it starts.
+    #[test]
+    fn test_sample_zero_steps_ends_at_the_start() {
+        let ccsr = CumCSR::convert(CSR::construct_from_edges(build_edges(), false));
+        for sampling in [EdgeSampling::Uniform, EdgeSampling::Exact, EdgeSampling::MetropolisHastings] {
+            let rwr = RWR { steps: Sample::Fixed(0), walks: 100, beta: 0.0, single_threaded: true, seed: 20222022, sampling };
+            let scores = rwr.sample(&ccsr, 0);
+            assert_eq!(scores.len(), 1);
+            assert_eq!(scores.get(&0), Some(&1.0));
+        }
+    }
+
+    /// A seed gives the same scores on one thread and on many, and from one call to the next;
+    /// another seed gives different ones.
+    #[test]
+    fn test_sample_is_the_same_on_any_thread_count() {
+        let graph = fan_out_graph();
+        for sampling in [EdgeSampling::Uniform, EdgeSampling::Exact, EdgeSampling::MetropolisHastings] {
+            for steps in [Sample::Fixed(2), Sample::Probability(0.3)] {
+                let rwr = RWR { steps, walks: 5 * DRAW_CHUNK + 17, beta: 0.5, single_threaded: false, seed: 11, sampling };
+                let scores = rwr.sample(&graph, 0);
+                assert_eq!(scores, rwr.sample(&graph, 0));
+                assert_eq!(scores, RWR { single_threaded: true, ..rwr }.sample(&graph, 0));
+                assert!(scores != RWR { seed: 12, ..rwr }.sample(&graph, 0));
+            }
+        }
     }
 
     /// `weighted=false` must sample neighbors uniformly regardless of edge weight.
@@ -494,22 +513,22 @@ mod rwr_tests {
     }
 
     #[test]
-    fn test_sample_bfs_restarts_are_unbiased_when_walks_spread() {
+    fn test_sample_restarts_are_unbiased_when_walks_spread() {
         let graph = fan_out_graph();
         let rwr = RWR { steps: Sample::Probability(0.1), walks: 100, beta: 0.,
-                        single_threaded: false, seed: 1234 };
-        let scores = rwr.sample_bfs(&graph, 0);
+                        single_threaded: false, seed: 1234, sampling: Default::default() };
+        let scores = rwr.sample(&graph, 0);
         let past_children: f32 = scores.iter().filter(|(k, _)| **k > 100).map(|(_, v)| *v).sum();
         assert!((past_children - 0.9).abs() < 0.1, "fraction past children: {}", past_children);
     }
 
-    /// Like `walk`, every walk at a node without out edges restarts from the start node.
+    /// Every walk at a node without out edges restarts from the start node.
     #[test]
-    fn test_sample_bfs_restarts_all_walks_at_dead_ends() {
+    fn test_sample_restarts_all_walks_at_dead_ends() {
         let graph = CumCSR::convert(CSR::construct_from_edges(vec![(0, 1, 1.)], false));
         let rwr = RWR { steps: Sample::Fixed(2), walks: 100, beta: 0.,
-                        single_threaded: false, seed: 1234 };
-        let scores = rwr.sample_bfs(&graph, 0);
+                        single_threaded: false, seed: 1234, sampling: Default::default() };
+        let scores = rwr.sample(&graph, 0);
         assert_eq!(scores.len(), 1, "{:?}", scores);
         assert_eq!(scores.get(&0), Some(&1.0), "{:?}", scores);
     }
@@ -523,14 +542,6 @@ mod rwr_tests {
         for bad in [0., -1., f32::NAN] {
             assert!(matches!(RWR::from_restarts(bad, 10), Err(Error::InvalidArgument(_))), "{}", bad);
         }
-    }
-
-    #[test]
-    fn test_walk_scores_dispatch_on_weighted() {
-        let ccsr = CumCSR::convert(CSR::construct_from_edges(build_edges(), false));
-        let rwr = RWR { seed: 1234, ..RWR::from_restarts(0.3, 500).unwrap() };
-        assert_eq!(rwr.walk_scores(&ccsr, 0, true), rwr.sample_bfs(&ccsr, 0));
-        assert_eq!(rwr.walk_scores(&ccsr, 0, false), rwr.sample(&ccsr, &Unweighted, 0));
     }
 
     #[test]
@@ -566,9 +577,10 @@ mod rwr_tests {
         let graph = CumCSR::convert(CSR::construct_from_edges(vec![(0, 1, 1.)], false));
         for single_threaded in [false, true] {
             let rwr = RWR { steps: Sample::Fixed(1), walks: 100, beta: 0.5,
-                            single_threaded, seed: 1234 };
-            assert_eq!(rwr.sample_bfs(&graph, 0).get(&1), Some(&1.0));
-            assert_eq!(rwr.sample(&graph, &Unweighted, 0).get(&1), Some(&1.0));
+                            single_threaded, seed: 1234, sampling: Default::default() };
+            for sampling in [EdgeSampling::Uniform, EdgeSampling::Exact, EdgeSampling::MetropolisHastings] {
+                assert_eq!(RWR { sampling, ..rwr }.sample(&graph, 0).get(&1), Some(&1.0));
+            }
         }
     }
 }

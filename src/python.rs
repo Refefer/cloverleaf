@@ -615,21 +615,29 @@ impl RandomWalker {
     ///        Higher betas discount popular nodes more, biasing toward rarer nodes.  Lower betas
     ///        reinforce popular nodes more.
     ///    
+    ///    sampling : EdgeSampling - Optional
+    ///        How weighted walks sample a node's edges.  EdgeSampling.Exact, the default, draws
+    ///        every sample independently by weight.  EdgeSampling.MetropolisHastings is cheaper
+    ///        per sample but needs many more walks for the same quality.
+    ///    
     ///    Returns
     ///    -------
     ///    Self
     ///        
     #[new]
-    #[pyo3(signature = (restarts, walks, beta=None))]
-    fn new(restarts: f32, walks: usize, beta: Option<f32>) -> PyResult<Self> {
+    #[pyo3(signature = (restarts, walks, beta=None, sampling=None))]
+    fn new(restarts: f32, walks: usize, beta: Option<f32>, sampling: Option<EdgeSampling>) -> PyResult<Self> {
         let mut rwr = RWR::from_restarts(restarts, walks)?;
         rwr.beta = beta.unwrap_or(rwr.beta);
+        if let Some(sampling) = sampling {
+            rwr.sampling = sampling.into();
+        }
         Ok(RandomWalker { rwr, beta })
     }
 
     /// Simple representation of the RandomWalker
     pub fn __repr__(&self) -> String {
-        format!("RandomWalker<restarts={:?}, walks={}, beta={:?}>", self.rwr.steps, self.rwr.walks, self.beta)
+        format!("RandomWalker<restarts={:?}, walks={}, beta={:?}, sampling={:?}>", self.rwr.steps, self.rwr.walks, self.beta, self.rwr.sampling)
     }
 
     ///    Performs a random walk on a graph, returning a list of nodes and their approxmiate
@@ -675,9 +683,11 @@ impl RandomWalker {
         let rwr = RWR {
             single_threaded: single_threaded.unwrap_or(self.rwr.single_threaded),
             seed: seed.unwrap_or(self.rwr.seed),
+            // An unweighted walk picks edges uniformly, whatever the walker's weighted method.
+            sampling: if weighted.unwrap_or(true) { self.rwr.sampling } else { crate::algos::rwr::EdgeSampling::Uniform },
             ..self.rwr
         };
-        let results = rwr.walk_scores(graph.graph(), node_id, weighted.unwrap_or(true));
+        let results = rwr.sample(graph.graph(), node_id);
 
         let fts = convert_filter_type(filter_type)?;
         Ok(graph.vocab.top_k_named(results, k, fts.as_ref()))
@@ -890,6 +900,26 @@ impl SparsePPR {
 
 }
 
+
+/// How a weighted random walk samples a node's edges when several walks reach the node together.
+/// `Exact` draws every sample independently by weight.  `MetropolisHastings` draws the first
+/// exactly and the rest from a Metropolis-Hastings chain, as XWalk does: cheaper per sample, but
+/// the samples are correlated, so the same number of walks gives noisier scores.
+#[pyclass(eq, eq_int, from_py_object)]
+#[derive(Clone,PartialEq)]
+pub enum EdgeSampling {
+    Exact,
+    MetropolisHastings
+}
+
+impl From<EdgeSampling> for crate::algos::rwr::EdgeSampling {
+    fn from(e: EdgeSampling) -> Self {
+        match e {
+            EdgeSampling::Exact => crate::algos::rwr::EdgeSampling::Exact,
+            EdgeSampling::MetropolisHastings => crate::algos::rwr::EdgeSampling::MetropolisHastings
+        }
+    }
+}
 
 /// Type of edge.  Undirected edges internally get converted to two directed edges.
 #[pyclass(eq, eq_int, from_py_object)]
@@ -5567,6 +5597,7 @@ fn cloverleaf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PoincareDistance>()?;
     m.add_class::<GraphBuilder>()?;
     m.add_class::<EdgeType>()?;
+    m.add_class::<EdgeSampling>()?;
     m.add_class::<EmbeddingPropagator>()?;
     m.add_class::<DistanceEmbedder>()?;
     m.add_class::<ClusterLPAEmbedder>()?;
