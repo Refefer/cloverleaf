@@ -422,14 +422,19 @@ impl CumCSR {
         })
     }
 
-    /// Converts a Compressed Sparse Row Format into a CDF version of weights
+    /// Converts a Compressed Sparse Row Format into a CDF version of weights.  Each node's edges
+    /// are first put in increasing order of weight (ties by target id).  An f32 CDF resolves
+    /// steps of about 6e-8 near 1.0 and far finer ones near 0, so with the light edges first every
+    /// edge of a row of millions keeps a probability of its own; in any other order the light
+    /// edges that land near 1.0 round to zero and can never be sampled.  It also puts the edges
+    /// sampled most next to each other, at the end of the row.  The weights are sorted before
+    /// they are accumulated, so each row is a valid CDF of the sorted edges.  Rows are sorted and
+    /// accumulated in parallel, in place.
     pub fn convert(mut csr: CSR) -> Self {
-        for start_stop in csr.rows.windows(2) {
-            let (start, stop) = (start_stop[0], start_stop[1]);
-            if start < stop {
-                convert_edges_to_cdf(&mut csr.weights[start..stop], None);
-            }
-        }
+        csr.par_iter_mut().for_each_init(Vec::new, |scratch, (edges, weights)| {
+            sort_row_by_weight(edges, weights, scratch);
+            convert_edges_to_cdf(weights, None);
+        });
         CumCSR(csr)
     }
 
@@ -446,7 +451,8 @@ impl CumCSR {
         (csr.rows.clone(), csr.columns.clone(), probabilities)
     }
 
-    /// Swaps out the underlying edge weghts with new edge weights and confirm invariants
+    /// Swaps out the underlying edge weghts with new edge weights and confirm invariants.  The
+    /// edges keep their order, so the new rows are not necessarily in increasing weight order.
     pub fn clone_with_edges(&self, weights: Vec<f32>) -> Result<CumCSR,&'static str> {
         if weights.len() != self.0.weights.len() {
             Err("weights lengths not equal!")?
@@ -688,6 +694,21 @@ impl <'a> Iterator for CDFtoP<'a> {
     }
 }
 
+/// Puts one node's edges in increasing order of weight, ties by target id.  `weights` are raw
+/// weights or probabilities, not a CDF.  `scratch` is reused between rows.
+fn sort_row_by_weight(edges: &mut [NodeID], weights: &mut [f32], scratch: &mut Vec<(f32, NodeID)>) {
+    if weights.windows(2).all(|w| w[0] < w[1]) {
+        return;
+    }
+    scratch.clear();
+    scratch.extend(weights.iter().copied().zip(edges.iter().copied()));
+    scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (i, (w, e)) in scratch.iter().enumerate() {
+        weights[i] = *w;
+        edges[i] = *e;
+    }
+}
+
 /// Converts a set of weights to CDF
 pub fn convert_edges_to_cdf(weights: &mut [f32], sum: Option<f32>) {
 
@@ -728,7 +749,7 @@ mod csr_tests {
         let csr = CSR::construct_from_edges(vec![(0, 1, 1.), (0, 2, 3.), (1, 0, 2.), (2, 0, 0.)], false);
         let (offsets, columns, probs) = CumCSR::convert(csr).csr_arrays();
         assert_eq!(offsets, vec![0, 2, 3, 4]);
-        assert_eq!(columns, vec![1, 2, 0, 0]);
+        assert_eq!(columns, vec![1, 2, 0, 0], "each row is in increasing weight order");
         assert!((probs[0] - 0.25).abs() < 1e-6 && (probs[1] - 0.75).abs() < 1e-6);
         assert!((probs[2] - 1.).abs() < 1e-6);
         assert!((probs[3] - 1.).abs() < 1e-6, "an all-zero row becomes uniform: {:?}", probs);
@@ -813,8 +834,9 @@ mod csr_tests {
         let ccsr = CumCSR::convert(csr);
 
         assert_eq!(ccsr.0.rows, vec![0, 1, 4, 5]);
-        assert_eq!(ccsr.0.columns, vec![1, 1, 2, 0, 0]);
-        assert_eq!(ccsr.0.weights, vec![1., 3./15., 5./15., 15./15., 1.]);
+        // Node 1's edges in increasing weight order: 2 (2), 1 (3), 0 (10).
+        assert_eq!(ccsr.0.columns, vec![1, 2, 1, 0, 0]);
+        assert_eq!(ccsr.0.weights, vec![1., 2./15., 5./15., 15./15., 1.]);
 
     }
 
@@ -827,7 +849,7 @@ mod csr_tests {
 
         let weights = ccsr.get_edges(1).1;
         let ps = CDFtoP::new(weights);
-        let exp = vec![3./15., 2./15., 10./15.];
+        let exp = vec![2./15., 3./15., 10./15.];
         ps.zip(exp.iter()).for_each(|(p, exp_p)| {
             assert!((p - exp_p).abs() < 1e-7);
         });
@@ -842,6 +864,31 @@ mod csr_tests {
         convert_edges_to_cdf(&mut empty, None);
         convert_edges_to_cdf(&mut empty, Some(0.0));
         convert_edges_to_cdf(&mut empty, Some(1.0));
+    }
+
+    /// Each row of a converted graph is in increasing order of weight (ties by target id), and
+    /// its CDF is over the edges in that order.
+    #[test]
+    fn convert_sorts_rows_by_weight() {
+        let edges = vec![(0, 1, 1.), (0, 2, 5.), (0, 3, 1.), (0, 4, 3.), (1, 0, 2.), (2, 0, 0.), (2, 3, 0.)];
+        let graph = CumCSR::convert(CSR::construct_from_edges(edges, false));
+        let (targets, cdf) = graph.get_edges(0);
+        assert_eq!(targets, &[1, 3, 4, 2]);
+        let probs: Vec<f32> = CDFtoP::new(cdf).collect();
+        for (p, e) in probs.iter().zip([0.1, 0.1, 0.3, 0.5]) {
+            assert!((p - e).abs() < 1e-6);
+        }
+        assert_eq!(*cdf.last().unwrap(), 1.);
+        // A row of zero weights becomes uniform, in id order.
+        let (targets, cdf) = graph.get_edges(2);
+        assert_eq!(targets, &[0, 3]);
+        assert_eq!(cdf, &[0.5, 1.]);
+        // The transpose is sorted too.
+        let t = graph.transpose();
+        for node in 0..t.len() {
+            let probs: Vec<f32> = CDFtoP::new(t.get_edges(node).1).collect();
+            assert!(probs.windows(2).all(|w| w[0] <= w[1] + 1e-6));
+        }
     }
 
     #[test]

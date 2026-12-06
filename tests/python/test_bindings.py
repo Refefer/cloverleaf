@@ -162,8 +162,9 @@ def test_neighborhood_samplers(graph, tmp_path):
     assert x(direct, 2) == pytest.approx(2.0) and x(direct, 0) == pytest.approx(1.0)
     same = cl.NeighborhoodAligner(alpha=0.0, sampler=cl.NeighborhoodSampler.edges()).align(embs, g)
     assert [x(same, i) for i in range(5)] == pytest.approx([x(direct, i) for i in range(5)])
-    # Two-step walks from 0 end on 0 (left out) or 2; from 2, on 0 or 4 (and 2).
-    two = cl.NeighborhoodAligner(alpha=0.0, sampler=cl.NeighborhoodSampler.ppr(2, walks=4000, seed=3)).align(embs, g)
+    # Two-step walks from 0 end on 0 (left out) or 2; from 2, on 0 or 4 (and 2).  Enough walks that
+    # the 0.1 tolerance below is seven standard deviations, whatever the seed.
+    two = cl.NeighborhoodAligner(alpha=0.0, sampler=cl.NeighborhoodSampler.ppr(2, walks=40000, seed=3)).align(embs, g)
     assert x(two, 0) == pytest.approx(2.0) and x(two, 2) == pytest.approx(2.0, abs=0.1)
     assert "ppr" in repr(cl.NeighborhoodSampler.ppr(0.5, k=10)) and "Sampler" in repr(cl.NeighborhoodAligner())
     for bad in [dict(steps=0.0), dict(steps=2.5), dict(steps=2, k=0), dict(steps=2, walks=0), dict(steps=2, beta=-1.0)]:
@@ -579,6 +580,21 @@ def test_random_walker_walks(graph, restarts, weighted):
     assert all(node in [n(i) for i in range(4)] for node, _ in out)
     assert [s for _, s in out] == sorted((s for _, s in out), reverse=True)
     assert out == walker.walk(graph, n(0), seed=1, k=3, weighted=weighted)
+
+
+@pytest.mark.parametrize("sampling", [None, cl.EdgeSampling.Exact, cl.EdgeSampling.MetropolisHastings])
+def test_random_walker_edge_sampling(sampling):
+    # One step from a node whose edges weigh 1, 3 and 6: either way of sampling ranks them by weight
+    # and scores them close to their share.
+    builder = cl.GraphBuilder()
+    for target, weight in (("a", 1.0), ("b", 3.0), ("c", 6.0)):
+        builder.add_edge(("q", "x"), ("p", target), weight, cl.EdgeType.Directed)
+    walker = cl.RandomWalker(1, 20000, beta=0.0) if sampling is None else cl.RandomWalker(1, 20000, beta=0.0, sampling=sampling)
+    assert ("Exact" if sampling in (None, cl.EdgeSampling.Exact) else "MetropolisHastings") in repr(walker)
+    scores = dict(walker.walk(builder.build_graph(), ("q", "x"), seed=3))
+    assert sum(scores.values()) == pytest.approx(1.0, abs=1e-4)
+    for target, share in (("a", 0.1), ("b", 0.3), ("c", 0.6)):
+        assert scores[("p", target)] == pytest.approx(share, abs=0.05)
 
 
 def test_random_path_is_seeded(graph):

@@ -8,7 +8,6 @@ use rayon::prelude::*;
 
 use crate::algos::rwr::RWR;
 use crate::algos::utils::Sample;
-use crate::sampler::Weighted;
 use crate::graph::{Graph as CGraph, CDFGraph, NodeID};
 use crate::progress::CLProgressBar;
 use crate::error::Error;
@@ -97,7 +96,7 @@ pub fn ppr_lists<G: CGraph + CDFGraph + Send + Sync>(
     indicator: bool
 ) -> WalkLibrary {
     let mut walk_lib = WalkLibrary::new(graph.len(), k);
-    let rwr = RWR { steps, walks, beta, single_threaded: false, seed: seed + 13 };
+    let rwr = RWR { steps, walks, beta, single_threaded: false, seed: seed + 13, sampling: Default::default() };
 
     let pb = CLProgressBar::new(graph.len() as u64, indicator);
     pb.update_message(|msg| write!(msg, "Computing random walks...").unwrap());
@@ -107,7 +106,7 @@ pub fn ppr_lists<G: CGraph + CDFGraph + Send + Sync>(
             let mut nodes = Vec::with_capacity(k);
             let mut weights = Vec::with_capacity(k);
 
-            let mut scores: Vec<_> = rwr.sample(graph, &Weighted, *node_id).into_iter().collect();
+            let mut scores: Vec<_> = rwr.sample(graph, *node_id).into_iter().collect();
             // Ties broken by node id, so the lists don't depend on hash map order.
             scores.sort_by_key(|(n, v)| (FloatOrd(-*v), *n));
             scores.into_iter()

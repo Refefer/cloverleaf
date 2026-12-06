@@ -86,11 +86,11 @@ impl PPREmbed {
                 walks: self.num_walks,
                 beta: self.beta,
                 single_threaded: false,
-                seed: self.seed + node_id as u64
+                seed: self.seed + node_id as u64, sampling: Default::default()
             };
 
             let mut feat_maps = HashMap::new();
-            rwr.sample_bfs(graph, node_id)
+            rwr.sample(graph, node_id)
                 .into_iter()
                 .for_each(|(node_id, weight)| {
                     features.get_features(node_id).iter().for_each(|feat_id| {

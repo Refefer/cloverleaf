@@ -76,7 +76,9 @@ pub fn propagate_features(
             // L2norm the features
             working_vec.clear();
             working_vec.extend(working_map.drain());
-            working_vec.sort_by_key(|(_, w)| FloatOrd(-*w));
+            // Heaviest first; features of equal weight by id, so the result doesn't depend on the
+            // map's iteration order.
+            working_vec.sort_by_key(|(f, w)| (FloatOrd(-*w), *f));
             let norm = working_vec.iter()
                 .map(|(_, w)| w.powf(2.))
                 .sum::<f32>().sqrt();

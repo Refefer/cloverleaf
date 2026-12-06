@@ -89,8 +89,8 @@ impl NeighborhoodSampler for PprNeighbors {
     fn neighbours<G: Graph + CDFGraph + Send + Sync>(&self, graph: &G, node: NodeID, out: &mut Vec<(NodeID, f32)>) {
         // Single threaded: nodes are aligned in parallel already.
         let rwr = RWR { steps: self.steps, walks: self.walks, beta: self.beta, single_threaded: true,
-                        seed: self.seed };
-        let mut scores: Vec<(NodeID, f32)> = rwr.walk_scores(graph, node, true).into_iter()
+                        seed: self.seed, sampling: Default::default() };
+        let mut scores: Vec<(NodeID, f32)> = rwr.sample(graph, node).into_iter()
             .filter(|(n, s)| *n != node && *s > 0.)
             .collect();
         // Ties broken by node id, so the neighbourhood doesn't depend on hash map order.

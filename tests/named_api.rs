@@ -154,13 +154,13 @@ fn policy_evaluation_copies_shared_graphs() {
 /// Walks, ranked and named, the way the Python walkers return them.
 #[test]
 fn walks_by_name() {
-    use cloverleaf::algos::rwr::{RWR, SparsePpr};
+    use cloverleaf::algos::rwr::{EdgeSampling, RWR, SparsePpr};
     let g = two_triangles();
     let start = g.node_id("n", "a").unwrap();
     let rwr = RWR::from_restarts(0.3, 1000).unwrap();
     let only_n = HashSet::from(["n".to_string()]);
-    for weighted in [true, false] {
-        let top = g.vocab().top_k_named(rwr.walk_scores(g.graph(), start, weighted), Some(3), Some(&only_n));
+    for sampling in [EdgeSampling::Exact, EdgeSampling::MetropolisHastings, EdgeSampling::Uniform] {
+        let top = g.vocab().top_k_named(RWR { sampling, ..rwr }.sample(g.graph(), start), Some(3), Some(&only_n));
         assert_eq!(top.len(), 3);
         assert!(top.iter().all(|((node_type, _), _)| node_type == "n"));
         assert!(top.windows(2).all(|w| w[0].1 >= w[1].1));
