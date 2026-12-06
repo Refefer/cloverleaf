@@ -452,7 +452,7 @@ Random Walks with Restarts is an algorithm which estimates the stationary distri
 1. `walks` - Number of random walks to perform.  The larger the number, the more accurate the estimation with the expense of latency.
 2. `restarts` - Float defining the termination criteria.  When `restarts` is between (0,1), walk termination is probabilistic.  When `restarts` >=1, it is interpreted as a fixed number of steps (e.g. restarts=3 would indicate walks should be terminated after three steps). 
 3. `beta` - Damping parameter controlling how much to bias toward popular vs rare items. See [6] for more details.
-4. `sampling` - How weighted walks sample a node's edges. `EdgeSampling.Exact`, the default, draws every sample independently in proportion to weight. `EdgeSampling.MetropolisHastings` draws the first sample exactly and the rest from a Metropolis-Hastings chain; it is cheaper per sample, but its samples are correlated, so it needs many more walks for the same quality, most of all on nodes whose edge weights are skewed.
+4. `sampling` - How weighted walks sample a node's edges. `EdgeSampling.Exact`, the default, draws every sample independently in proportion to weight. `EdgeSampling.MetropolisHastings` draws the first sample exactly and the rest from a Metropolis-Hastings chain that steps between edges of similar weight, as XWalk does; it is cheaper per sample, but its samples are correlated, so it needs many more walks for the same quality, most of all on nodes whose edge weights are skewed.
 
 #### Example
 

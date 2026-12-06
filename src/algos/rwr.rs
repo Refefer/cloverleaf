@@ -3,7 +3,7 @@
 use hashbrown::{HashMap,HashSet};
 use rand::prelude::*;
 use rand_xorshift::XorShiftRng;
-use rand_distr::{Binomial,Distribution};
+use rand_distr::{Binomial,Distribution,StandardNormal};
 use rayon::prelude::*;
 
 use crate::graph::{Graph,NodeID,CDFtoP,CDFGraph};
@@ -22,12 +22,18 @@ pub enum EdgeSampling {
     #[default]
     Exact,
     /// In proportion to weight, as in XWalk (Eskreis-Winkler et al., 2023): the first sample is
-    /// an exact draw and the rest come from a Metropolis-Hastings chain started there, with a
-    /// uniformly random edge as the proposal: O(1) each.  The samples have the right
-    /// distribution but are correlated, heavily so on rows with skewed weights, where a given
-    /// number of walks is worth far fewer independent draws.
+    /// an exact draw and the rest come from a Metropolis-Hastings chain started there: O(1)
+    /// each.  The chain proposes an edge a normally distributed number of places along the row
+    /// from the current one ([`MH_PROPOSAL_VARIANCE`]); rows are sorted by weight, so nearby
+    /// edges have similar weights and most proposals are accepted.  The samples have the right
+    /// distribution but are correlated, more so on rows with skewed weights, where a given
+    /// number of walks is worth fewer independent draws.
     MetropolisHastings,
 }
+
+/// Variance of the Metropolis-Hastings proposal's step along a row, as a fraction of the row's
+/// length squared.  The step's standard deviation is never less than one place.
+pub const MH_PROPOSAL_VARIANCE: f32 = 0.005;
 
 impl EdgeSampling {
     /// Adds `walks` samples of `node`'s edges to `entries`, as counts per neighbour.  Walks at a
@@ -61,12 +67,20 @@ impl EdgeSampling {
                 let probs = CDFtoP::new(weights);
                 let mut cur_idx = weighted_sample_cdf(weights, rng).min(last);
                 *entries.entry(edges[cur_idx]).or_insert(0) += 1;
+                let sd = (MH_PROPOSAL_VARIANCE.sqrt() * edges.len() as f32).max(1.);
                 for _ in 1..walks {
+                    // A step past the heaviest edge (the row's last) is reflected back and one
+                    // before the lightest is rejected: both keep the proposal symmetric, so the
+                    // acceptance test needs only the two probabilities.
+                    let step = (rng.sample::<f32, _>(StandardNormal) * sd).round() as i64;
+                    let mut candidate = cur_idx as i64 + step;
+                    // Reflected about the row's end, not its last edge: one place past the end
+                    // lands on the last edge, which is what makes the two directions equal.
+                    if candidate > last as i64 { candidate = 2 * last as i64 + 1 - candidate; }
                     // A rejected proposal counts the current edge again: the repeats are what
                     // give a heavy edge its share.
-                    let candidate = rng.gen_range(0..=last);
-                    if rng.gen::<f32>() * probs.prob(cur_idx) < probs.prob(candidate) {
-                        cur_idx = candidate;
+                    if candidate >= 0 && rng.gen::<f32>() * probs.prob(cur_idx) < probs.prob(candidate as usize) {
+                        cur_idx = candidate as usize;
                     }
                     *entries.entry(edges[cur_idx]).or_insert(0) += 1;
                 }
